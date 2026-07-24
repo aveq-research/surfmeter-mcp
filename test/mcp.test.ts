@@ -3,6 +3,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { createServer } from "../src/server.js";
+import { packageVersion } from "../src/version.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -37,6 +38,11 @@ describe("Surfmeter MCP protocol surface", () => {
       server.connect(serverTransport),
       protocolClient.connect(clientTransport),
     ]);
+
+    expect(protocolClient.getServerVersion()).toEqual({
+      name: "surfmeter",
+      version: packageVersion,
+    });
 
     const tools = await protocolClient.listTools();
     expect(tools.tools.map((tool) => tool.name).sort()).toEqual(

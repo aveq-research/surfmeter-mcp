@@ -70,3 +70,34 @@ Check formatting without changing files:
 ```bash
 pnpm format:check
 ```
+
+## Publishing
+
+The `publish.yml` GitHub Actions workflow publishes the package to npm through OIDC. It does not use an npm access token.
+
+Before publishing:
+
+- Set a new version with `pnpm version patch --no-git-tag-version`. Replace `patch` with `minor` or `major` when appropriate. The server reads this version from `package.json` at runtime.
+- Run `pnpm test:all`.
+- Commit and push the release changes to `master`.
+
+To publish from the GitHub website:
+
+1. Open the repository's **Actions** tab.
+2. Select **Publish package**.
+3. Select **Run workflow**.
+4. Choose the `master` branch and confirm **Run workflow**.
+
+To publish with the GitHub CLI:
+
+```bash
+gh workflow run publish.yml --ref master
+```
+
+List recent publishing runs:
+
+```bash
+gh run list --workflow publish.yml
+```
+
+The workflow installs the locked dependencies, runs the complete release checks, builds the package, and publishes the version from `package.json` with the npm `latest` tag.

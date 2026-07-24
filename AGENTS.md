@@ -56,9 +56,8 @@ Register it in `registerSurfmeterTools()` with a description written for discove
 
 Stdout carries MCP protocol messages only. All diagnostics go to stderr through `console.error`.
 
-The server version is written twice: in `package.json` and in the `McpServer` constructor in `src/server.ts`. Keep them in sync when releasing.
+The server reads its version from `package.json` through `src/version.ts`. Change it with `pnpm version <patch|minor|major> --no-git-tag-version` when releasing.
 
 The project is ESM with `module: NodeNext`, so relative imports must carry a `.js` extension even when the source file is `.ts`. TypeScript runs with `strict`, `noUncheckedIndexedAccess`, and `exactOptionalPropertyTypes`; the last one means an optional property cannot be assigned an explicit `undefined`, which is why handlers spread objects rather than setting keys conditionally.
 
 Magic-link and session endpoints are deliberately not exposed. They are browser authentication mechanisms and are unnecessary when the server already authenticates with a management API key.
-

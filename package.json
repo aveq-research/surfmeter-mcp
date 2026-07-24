@@ -1,5 +1,5 @@
 {
-  "name": "@aveq/surfmeter-mcp",
+  "name": "@aveq-research/surfmeter-mcp",
   "version": "0.2.0",
   "description": "MCP server for the AVEQ Surfmeter management API",
   "type": "module",
@@ -8,11 +8,14 @@
   },
   "files": [
     "build",
-    "skills",
     "README.md",
     "LICENSE"
   ],
   "packageManager": "pnpm@10.28.2",
+  "publishConfig": {
+    "access": "public",
+    "registry": "https://registry.npmjs.org/"
+  },
   "scripts": {
     "build": "tsc && chmod 755 build/index.js",
     "check": "tsc --noEmit",

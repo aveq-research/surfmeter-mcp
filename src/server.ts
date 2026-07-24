@@ -3,12 +3,13 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { SurfmeterClient } from "./client.js";
 import type { SurfmeterConfig } from "./config.js";
 import { registerSurfmeterTools } from "./tools.js";
+import { packageVersion } from "./version.js";
 
 export function createServer(config: SurfmeterConfig): McpServer {
   const server = new McpServer(
     {
       name: "surfmeter",
-      version: "0.2.0",
+      version: packageVersion,
     },
     {
       instructions:
