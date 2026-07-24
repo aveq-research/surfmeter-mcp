@@ -1,0 +1,40 @@
+{
+  "name": "@aveq/surfmeter-mcp",
+  "version": "0.2.0",
+  "description": "MCP server for the AVEQ Surfmeter management API",
+  "type": "module",
+  "bin": {
+    "surfmeter-mcp": "./build/index.js"
+  },
+  "files": [
+    "build",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
+  "packageManager": "pnpm@10.28.2",
+  "scripts": {
+    "build": "tsc && chmod 755 build/index.js",
+    "check": "tsc --noEmit",
+    "format": "biome format --write .",
+    "format:check": "biome format .",
+    "test": "vitest run",
+    "test:integration": "vitest run test/integration",
+    "test:all": "pnpm format:check && pnpm check && pnpm test && pnpm build",
+    "prepack": "pnpm build"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.29.0",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.4.7",
+    "@types/node": "^24.10.0",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.10"
+  },
+  "license": "MIT"
+}
