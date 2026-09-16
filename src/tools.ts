@@ -102,6 +102,10 @@ const numericId = z.number().int().positive();
 const nullableString = z.string().nullable().optional();
 const role = z.enum(["org_admin", "admin", "editor", "viewer"]);
 const keyKind = z.enum(["export", "client_analytics", "client_admin"]);
+const clientPageLimit = z.number().int().min(1).max(25).default(20);
+const clientPageOffset = z.number().int().nonnegative().default(0);
+const fleetHealthState = z.enum(["healthy", "warning", "critical", "unknown"]);
+const systemStatusLimit = z.number().int().min(1).max(100).default(20);
 const jsonObject = z.record(z.string(), z.unknown());
 const searchBody = z
   .union([jsonObject, z.string().min(2)])
@@ -119,6 +123,7 @@ const notificationConfig = z
   .object({
     anomaly_events: z.boolean().optional(),
     client_offline: z.boolean().optional(),
+    client_degraded: z.boolean().optional(),
     anomaly_events_frequency: z.enum(["immediate", "digest"]).optional(),
     anomaly_events_digest_hours: z.number().int().min(1).max(168).optional(),
     anomaly_events_digest_interval_unit: z
@@ -150,6 +155,90 @@ async function data(
   return (await client.request(request)).data;
 }
 
+async function clientPage(
+  client: SurfmeterClient,
+  offset: number,
+  limit: number,
+): Promise<unknown> {
+  const response = await data(client, { path: "clients" });
+  if (
+    typeof response !== "object" ||
+    response === null ||
+    !("clients" in response) ||
+    !Array.isArray(response.clients)
+  ) {
+    throw new Error(
+      "Unexpected Surfmeter clients response: expected a clients array",
+    );
+  }
+
+  const clients = response.clients.slice(offset, offset + limit);
+  const total = response.clients.length;
+  const nextOffset =
+    offset + clients.length < total ? offset + clients.length : null;
+
+  return {
+    ...response,
+    clients,
+    pagination: {
+      offset,
+      limit,
+      returned: clients.length,
+      total,
+      has_more: nextOffset !== null,
+      next_offset: nextOffset,
+    },
+  };
+}
+
+async function fleetHealthPage(
+  client: SurfmeterClient,
+  offset: number,
+  limit: number,
+  state?: z.infer<typeof fleetHealthState>,
+): Promise<unknown> {
+  const response = await data(client, { path: "fleet_health" });
+  if (
+    typeof response !== "object" ||
+    response === null ||
+    !("client_health_states" in response) ||
+    !Array.isArray(response.client_health_states)
+  ) {
+    throw new Error(
+      "Unexpected Surfmeter fleet-health response: expected a client_health_states array",
+    );
+  }
+
+  const allStates = response.client_health_states;
+  const matchingStates =
+    state === undefined
+      ? allStates
+      : allStates.filter(
+          (entry) =>
+            typeof entry === "object" &&
+            entry !== null &&
+            "state" in entry &&
+            entry.state === state,
+        );
+  const page = matchingStates.slice(offset, offset + limit);
+  const nextOffset =
+    offset + page.length < matchingStates.length ? offset + page.length : null;
+
+  return {
+    ...response,
+    client_health_states: page,
+    pagination: {
+      offset,
+      limit,
+      returned: page.length,
+      total: matchingStates.length,
+      unfiltered_total: allStates.length,
+      has_more: nextOffset !== null,
+      next_offset: nextOffset,
+    },
+  };
+}
+
 function apiKeyPath(kind: z.infer<typeof keyKind>): string {
   return `${kind}_api_keys`;
 }
@@ -179,11 +268,12 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_get_license_usage",
     description:
-      "Get monthly license usage. Use extended=true for license units and per-subject distribution.",
+      "Get monthly license usage. Use extended=true for license units and per-subject or registration-key distribution.",
     schema: {
       start_time: z.string().optional(),
       end_time: z.string().optional(),
       extended: z.boolean().optional(),
+      registration_key_id: numericId.optional(),
     },
     readOnly: true,
     handler: (args) => data(client, { path: "license_usage", query: args }),
@@ -192,10 +282,10 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_list_clients",
     description:
-      "List all owned and shared Surfmeter clients visible to the current API key.",
-    schema: {},
+      "List a bounded page of owned and shared Surfmeter clients visible to the current API key. Follow pagination.next_offset until null to read every client.",
+    schema: { offset: clientPageOffset, limit: clientPageLimit },
     readOnly: true,
-    handler: () => data(client, { path: "clients" }),
+    handler: ({ offset, limit }) => clientPage(client, offset, limit),
   });
   register(server, {
     name: "surfmeter_get_client",
@@ -245,6 +335,55 @@ export function registerSurfmeterTools(
         data(client, { method: "POST", path: `clients/${id}/${action}` }),
     });
   }
+  register(server, {
+    name: "surfmeter_update_client_notification_preferences",
+    description:
+      "Partially update anomaly, offline, or system-health notification mutes for an owned client. Shared clients are read-only.",
+    schema: {
+      id,
+      anomalies_muted: z.boolean().optional(),
+      offline_notifications_muted: z.boolean().optional(),
+      system_health_notifications_muted: z.boolean().optional(),
+    },
+    readOnly: false,
+    handler: ({ id, ...body }) =>
+      data(client, {
+        method: "PATCH",
+        path: `clients/${id}/notification_preferences`,
+        body,
+      }),
+  });
+
+  register(server, {
+    name: "surfmeter_list_fleet_health",
+    description:
+      "List a bounded page of client fleet-health evaluations. Optionally filter by healthy, warning, critical, or unknown state before pagination.",
+    schema: {
+      state: fleetHealthState.optional(),
+      offset: clientPageOffset,
+      limit: clientPageLimit,
+    },
+    readOnly: true,
+    handler: ({ state, offset, limit }) =>
+      fleetHealthPage(client, offset, limit, state),
+  });
+  register(server, {
+    name: "surfmeter_list_client_system_status_records",
+    description:
+      "List recent CPU, memory, disk, and connection status records for one visible client, newest first.",
+    schema: {
+      client_id: numericId,
+      start_time: z.string().optional(),
+      end_time: z.string().optional(),
+      limit: systemStatusLimit,
+    },
+    readOnly: true,
+    handler: ({ client_id, ...query }) =>
+      data(client, {
+        path: `clients/${client_id}/system_status_records`,
+        query,
+      }),
+  });
 
   register(server, {
     name: "surfmeter_list_client_groups",
@@ -682,6 +821,17 @@ export function registerSurfmeterTools(
       "Search and aggregate measurement documents with Elasticsearch Query DSL. Prefer filters and aggregations server-side; use .keyword for exact text fields.",
     schema: {
       ...searchOptions,
+      index_scope: z
+        .enum([
+          "web",
+          "video",
+          "network",
+          "speedtest",
+          "conferencing",
+          "gaming",
+        ])
+        .optional()
+        .describe("Limit the search to one measurement index family"),
       scroll: z
         .string()
         .regex(/^\d+[smh]$/)
@@ -702,8 +852,8 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_get_p1203_report",
     description:
-      "Get the ITU-T P.1203 input/client-report data for one video measurement.",
-    schema: { id: z.string().min(1) },
+      "Get ITU-T P.1203 input data using the parent video measurement's numeric id field, not video_measurement_id.",
+    schema: { id: numericId },
     readOnly: true,
     handler: ({ id }) =>
       data(client, { path: `measurements/${id}/p1203_client_report` }),
@@ -711,12 +861,23 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_get_network_performance_report",
     description:
-      "Get the network performance client report attached to one web measurement.",
-    schema: { id: z.string().min(1) },
+      "Get a network performance report using the parent web measurement's numeric id field, not web_measurement_id.",
+    schema: { id: numericId },
     readOnly: true,
     handler: ({ id }) =>
       data(client, {
         path: `measurements/${id}/network_performance_report`,
+      }),
+  });
+  register(server, {
+    name: "surfmeter_get_lightweight_video_player_performance_report",
+    description:
+      "Get request outcomes, retries, failures, timing, throughput, and byte ranges using the parent measurement's numeric id field, not video_measurement_id.",
+    schema: { id: numericId },
+    readOnly: true,
+    handler: ({ id }) =>
+      data(client, {
+        path: `measurements/${id}/lightweight_video_player_performance_report`,
       }),
   });
 
@@ -882,6 +1043,8 @@ export function registerSurfmeterTools(
         .positive()
         .nullable()
         .optional(),
+      client_offline_detection_enabled: z.boolean().optional(),
+      client_degraded_detection_enabled: z.boolean().optional(),
     },
     readOnly: false,
     handler: (body) =>
@@ -906,6 +1069,43 @@ export function registerSurfmeterTools(
       data(client, {
         method: "PUT",
         path: "data_owner/anomaly_detection_config",
+        body,
+      }),
+  });
+  const degradedDetectionThreshold = z
+    .number()
+    .int()
+    .min(1)
+    .max(100)
+    .nullable()
+    .optional();
+  const degradedDetectionConfig = {
+    cpu_warning_percent: degradedDetectionThreshold,
+    cpu_critical_percent: degradedDetectionThreshold,
+    memory_warning_percent: degradedDetectionThreshold,
+    memory_critical_percent: degradedDetectionThreshold,
+    disk_warning_percent: degradedDetectionThreshold,
+    disk_critical_percent: degradedDetectionThreshold,
+  };
+  register(server, {
+    name: "surfmeter_get_degraded_detection_config",
+    description:
+      "Get organization overrides, effective values, and server defaults for CPU, memory, and disk health thresholds.",
+    schema: {},
+    readOnly: true,
+    handler: () =>
+      data(client, { path: "data_owner/degraded_detection_config" }),
+  });
+  register(server, {
+    name: "surfmeter_update_degraded_detection_config",
+    description:
+      "Partially update organization CPU, memory, and disk warning or critical percentages. Null restores a server default; warning must remain below critical.",
+    schema: degradedDetectionConfig,
+    readOnly: false,
+    handler: (body) =>
+      data(client, {
+        method: "PUT",
+        path: "data_owner/degraded_detection_config",
         body,
       }),
   });
@@ -1091,34 +1291,82 @@ function registerCatalogTools(
   registerActive(server, {
     name: "surfmeter_get_clients",
     description:
-      "List all visible Surfmeter clients, or get one client when id is supplied.",
-    schema: { id: id.optional() },
+      "Get one Surfmeter client when id is supplied, or list a bounded page of visible clients. List responses include total and next_offset pagination metadata.",
+    schema: {
+      id: id.optional(),
+      offset: clientPageOffset,
+      limit: clientPageLimit,
+    },
     readOnly: true,
-    handler: ({ id }) =>
-      data(client, { path: id === undefined ? "clients" : `clients/${id}` }),
+    handler: ({ id, offset, limit }) =>
+      id === undefined
+        ? clientPage(client, offset, limit)
+        : data(client, { path: `clients/${id}` }),
   });
 
   registerActive(server, {
     name: "surfmeter_get_system_status",
     description:
-      "Read server version, measurement options, license usage, or Surfmeter AI status.",
+      "Read server metadata, license usage, fleet health, one client's status history, detection thresholds, or Surfmeter AI status.",
     schema: {
       resource: z.enum([
         "version",
         "measurement_options",
         "license_usage",
+        "fleet_health",
+        "client_status_records",
+        "degraded_detection_config",
         "ai_status",
       ]),
       start_time: z.string().optional(),
       end_time: z.string().optional(),
       extended: z.boolean().optional(),
+      registration_key_id: numericId.optional(),
+      client_id: numericId.optional(),
+      state: fleetHealthState.optional(),
+      offset: clientPageOffset,
+      limit: systemStatusLimit,
     },
     readOnly: true,
-    handler: ({ resource, start_time, end_time, extended }) => {
+    handler: ({
+      resource,
+      start_time,
+      end_time,
+      extended,
+      registration_key_id,
+      client_id,
+      state,
+      offset,
+      limit,
+    }) => {
       if (resource === "license_usage") {
         return data(client, {
           path: "license_usage",
-          query: { start_time, end_time, extended },
+          query: {
+            start_time,
+            end_time,
+            extended,
+            registration_key_id,
+          },
+        });
+      }
+      if (resource === "fleet_health") {
+        return fleetHealthPage(client, offset, Math.min(limit, 25), state);
+      }
+      if (resource === "client_status_records") {
+        if (client_id === undefined) {
+          throw new Error(
+            "client_id is required when resource is client_status_records",
+          );
+        }
+        return data(client, {
+          path: `clients/${client_id}/system_status_records`,
+          query: { start_time, end_time, limit },
+        });
+      }
+      if (resource === "degraded_detection_config") {
+        return data(client, {
+          path: "data_owner/degraded_detection_config",
         });
       }
       return data(client, {

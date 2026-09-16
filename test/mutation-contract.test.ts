@@ -25,6 +25,12 @@ const cases: MutationCase[] = [
     path: `/clients/1/${action}`,
   })),
   {
+    name: "surfmeter_update_client_notification_preferences",
+    args: { id: 1, system_health_notifications_muted: true },
+    method: "PATCH",
+    path: "/clients/1/notification_preferences",
+  },
+  {
     name: "surfmeter_create_client_group",
     args: { name: "Lab" },
     method: "POST",
@@ -96,7 +102,11 @@ const cases: MutationCase[] = [
   },
   {
     name: "surfmeter_update_user",
-    args: { id: 6, first_name: "Agent" },
+    args: {
+      id: 6,
+      first_name: "Agent",
+      notification_config: { client_degraded: true },
+    },
     method: "PUT",
     path: "/client_admin_users/6",
   },
@@ -214,7 +224,11 @@ const cases: MutationCase[] = [
   },
   {
     name: "surfmeter_update_settings",
-    args: { offline_threshold_minutes: 15 },
+    args: {
+      offline_threshold_minutes: 15,
+      client_offline_detection_enabled: true,
+      client_degraded_detection_enabled: true,
+    },
     method: "PUT",
     path: "/data_owner/settings",
   },
@@ -223,6 +237,12 @@ const cases: MutationCase[] = [
     args: { sensitivity: "medium" },
     method: "PUT",
     path: "/data_owner/anomaly_detection_config",
+  },
+  {
+    name: "surfmeter_update_degraded_detection_config",
+    args: { cpu_warning_percent: 80, cpu_critical_percent: 90 },
+    method: "PUT",
+    path: "/data_owner/degraded_detection_config",
   },
   {
     name: "surfmeter_explain_measurement",

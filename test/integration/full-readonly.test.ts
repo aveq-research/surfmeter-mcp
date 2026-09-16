@@ -30,6 +30,11 @@ describe.skipIf(!enabled)("full read-only Surfmeter integration", () => {
         "surfmeter_get_system_status",
         { resource: "license_usage", extended: false },
       ],
+      ["surfmeter_get_system_status", { resource: "fleet_health", limit: 5 }],
+      [
+        "surfmeter_get_system_status",
+        { resource: "degraded_detection_config" },
+      ],
       ["surfmeter_get_clients", {}],
       [
         "surfmeter_execute_read_action",
@@ -54,12 +59,16 @@ describe.skipIf(!enabled)("full read-only Surfmeter integration", () => {
             Record<string, unknown>,
           ],
       ),
-      ["surfmeter_search_measurements", { body: { size: 0 } }],
+      [
+        "surfmeter_search_measurements",
+        { body: { size: 0 }, index_scope: "video" },
+      ],
       ["surfmeter_search_anomalies", { body: { size: 0 } }],
       ...[
         ["surfmeter_list_anomaly_overrides", {}],
         ["surfmeter_get_anomaly_override_dimensions", {}],
         ["surfmeter_get_settings", {}],
+        ["surfmeter_get_degraded_detection_config", {}],
         ["surfmeter_get_anomaly_config", {}],
         ["surfmeter_get_ai_usage", {}],
       ].map(
@@ -82,6 +91,62 @@ describe.skipIf(!enabled)("full read-only Surfmeter integration", () => {
         `${name}: ${JSON.stringify(response.content)}`,
       ).not.toBe(true);
       expect(response.content.length, name).toBeGreaterThan(0);
+    }
+
+    const clientsResponse = await protocolClient.callTool({
+      name: "surfmeter_get_clients",
+      arguments: { limit: 1 },
+    });
+    const clientsText = clientsResponse.content.find(
+      (content) => content.type === "text",
+    );
+    const clientsPayload =
+      clientsText?.type === "text"
+        ? (JSON.parse(clientsText.text) as {
+            clients?: Array<{ id?: number }>;
+          })
+        : {};
+    const firstClientId = clientsPayload.clients?.[0]?.id;
+    if (firstClientId !== undefined) {
+      const statusResponse = await protocolClient.callTool({
+        name: "surfmeter_get_system_status",
+        arguments: {
+          resource: "client_status_records",
+          client_id: firstClientId,
+          limit: 1,
+        },
+      });
+      expect(statusResponse.isError).not.toBe(true);
+    }
+
+    const registrationKeysResponse = await protocolClient.callTool({
+      name: "surfmeter_execute_read_action",
+      arguments: {
+        action_id: "surfmeter_list_registration_keys",
+        params: {},
+      },
+    });
+    const registrationKeysText = registrationKeysResponse.content.find(
+      (content) => content.type === "text",
+    );
+    const registrationKeysPayload =
+      registrationKeysText?.type === "text"
+        ? (JSON.parse(registrationKeysText.text) as {
+            registration_keys?: Array<{ id?: number }>;
+          })
+        : {};
+    const firstRegistrationKeyId =
+      registrationKeysPayload.registration_keys?.[0]?.id;
+    if (firstRegistrationKeyId !== undefined) {
+      const licenseResponse = await protocolClient.callTool({
+        name: "surfmeter_get_system_status",
+        arguments: {
+          resource: "license_usage",
+          extended: true,
+          registration_key_id: firstRegistrationKeyId,
+        },
+      });
+      expect(licenseResponse.isError).not.toBe(true);
     }
 
     await protocolClient.close();

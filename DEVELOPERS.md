@@ -57,6 +57,16 @@ SURFMETER_FULL_INTEGRATION=1 \
 pnpm test:integration
 ```
 
+An opt-in write contract pass requires an organization-admin key. It writes the currently stored detection settings and client notification preferences back unchanged, so it exercises authorization and request contracts without changing their effective values. Use it only against a development server:
+
+```bash
+API_ENDPOINT=http://localhost:3001 \
+API_KEY=client_admin-replace-me \
+SURFMETER_FULL_INTEGRATION=1 \
+SURFMETER_WRITE_INTEGRATION=1 \
+pnpm test:integration
+```
+
 ## Formatting
 
 Format all supported files with Biome:

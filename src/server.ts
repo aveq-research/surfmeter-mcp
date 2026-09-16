@@ -13,7 +13,7 @@ export function createServer(config: SurfmeterConfig): McpServer {
     },
     {
       instructions:
-        "Use the promoted client, measurement, anomaly, and system-status tools directly. For every other operation, call surfmeter_search_actions, then use the executor named in its result. Call surfmeter_describe_action when the exact schema is needed. Never pass a write action to the read executor or a destructive action to the normal write executor. Confirm exact targets and consequences before calling surfmeter_execute_destructive_action. Elasticsearch exact text matches, aggregations, and sorts should use .keyword fields.",
+        "Use the promoted client, measurement, anomaly, and system-status tools directly. Client and fleet-health lists are paginated; follow pagination.next_offset until null only when every matching item is needed. For every other operation, call surfmeter_search_actions, then use the executor named in its result. Call surfmeter_describe_action when the exact schema is needed. Never pass a write action to the read executor or a destructive action to the normal write executor. Confirm exact targets and consequences before calling surfmeter_execute_destructive_action. Elasticsearch exact text matches, aggregations, and sorts should use .keyword fields; use measurement index_scope when the measurement family is known.",
     },
   );
 
