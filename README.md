@@ -1,6 +1,6 @@
 # Surfmeter MCP Server
 
-A Model Context Protocol server for the AVEQ Surfmeter management API. It exposes typed tools for clients, measurements, anomalies, groups, ISPs, users, keys, capabilities, settings, license usage, and the built-in AI assistant.
+A Model Context Protocol server for the AVEQ Surfmeter management API. It exposes typed tools for clients, measurements, anomalies, groups, ISPs, users, keys, capabilities, probe configurations, webhooks, settings, license usage, software downloads, and the built-in AI assistant.
 
 ## Requirements
 
@@ -85,19 +85,19 @@ The result identifies the action, its parameter names, and the correct executor.
 
 The server validates `params` against the selected action's internal Zod schema. It rejects action/executor category mismatches. Read, write, and destructive executors have separate MCP annotations so compatible hosts can apply the correct confirmation behavior.
 
-The internal catalog covers clients, notification preferences, fleet and system health, groups, ISP contracts, ISPs, users, API keys, registration keys, capabilities, measurements and supplementary reports, anomalies, tuning overrides, settings, detection thresholds, license usage, and Surfmeter's built-in AI assistant.
+The internal catalog covers clients and their config assignments, notification preferences, fleet and system health, groups, ISP contracts, ISPs, users, API keys, registration keys, capabilities, measurements and their client reports and traceroute hop details, anomalies, tuning overrides, settings, detection and KPI thresholds, outgoing webhooks and their deliveries, probe configuration (study descriptions, service credentials, measurement and schedule configs, and presets), license usage and its CSV export, software downloads, and Surfmeter's built-in AI assistant.
 
 Client list responses default to 20 records and accept `offset` and `limit` (maximum 25). They include `total`, `returned`, `has_more`, and `next_offset` under `pagination`. Pass `next_offset` as the next call's `offset`; a null value marks the final page. Single-client lookup with `id` is unchanged.
 
-Fleet-health responses use the same bounded pagination and can be filtered by `healthy`, `warning`, `critical`, or `unknown` state. Per-client system-status history defaults to 20 records and accepts a maximum of 100, with optional `start_time` and `end_time` filters.
+Fleet-health responses use the same bounded pagination and can be filtered by `healthy`, `warning`, `critical`, or `unknown` state. Entries carry a `stale` flag when the client has not reported within `stale_after_minutes`. Per-client system-status history defaults to 20 records and accepts a maximum of 100, with optional `start_time` and `end_time` filters.
 
-Magic-link and session endpoints are intentionally not exposed. They are browser authentication mechanisms and are neither needed nor appropriate when the MCP server already authenticates with a management API key.
+Configuration previews always mask credentials, because the MCP server never requests revealed passwords. Magic-link and session endpoints are intentionally not exposed. They are browser authentication mechanisms and are neither needed nor appropriate when the MCP server already authenticates with a management API key.
 
 ## Elasticsearch searches
 
 `surfmeter_search_measurements` and `surfmeter_search_anomalies` accept Elasticsearch Query DSL under `body`.
 
-Measurement searches also accept `index_scope` with `web`, `video`, `network`, `speedtest`, `conferencing`, or `gaming` to avoid searching unrelated index families.
+Measurement searches also accept `index_scope` with `web`, `video`, `network`, `speedtest`, `conferencing`, `gaming`, or `error_events` (player errors of client-analytics sessions) to avoid searching unrelated index families.
 
 Supplementary P.1203, web network-performance, and Lightweight Video Player reports use the parent measurement's numeric `id` field. Do not pass the subtype fields such as `video_measurement_id` or `web_measurement_id`.
 

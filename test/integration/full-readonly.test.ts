@@ -71,6 +71,14 @@ describe.skipIf(!enabled)("full read-only Surfmeter integration", () => {
         ["surfmeter_get_degraded_detection_config", {}],
         ["surfmeter_get_anomaly_config", {}],
         ["surfmeter_get_ai_usage", {}],
+        ["surfmeter_get_kpi_thresholds", {}],
+        ["surfmeter_list_webhook_event_types", {}],
+        ["surfmeter_list_webhooks", {}],
+        ["surfmeter_list_study_descriptions", {}],
+        ["surfmeter_list_service_credentials", {}],
+        ["surfmeter_list_measurement_configs", {}],
+        ["surfmeter_list_schedule_configs", {}],
+        ["surfmeter_list_config_presets", {}],
       ].map(
         ([action_id, params]) =>
           ["surfmeter_execute_read_action", { action_id, params }] as [

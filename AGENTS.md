@@ -35,7 +35,7 @@ The server is a thin, layered wrapper around one HTTP API. Requests flow `index.
 
 ### The action catalog
 
-This is the central design decision. The management API has roughly sixty operations, but the server advertises only ten MCP tools so that hosts do not have to load a huge tool definition. Everything else lives in an in-memory catalog that the model discovers at runtime.
+This is the central design decision. The management API has well over a hundred operations, but the server advertises only ten MCP tools so that hosts do not have to load a huge tool definition. Everything else lives in an in-memory catalog that the model discovers at runtime.
 
 Two registration functions in `tools.ts` control this:
 
