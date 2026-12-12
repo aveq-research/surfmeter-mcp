@@ -2,12 +2,30 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import type { ToolMode } from "../src/config.js";
 import { createServer } from "../src/server.js";
 import { packageVersion } from "../src/version.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
 });
+
+async function connect(toolMode: ToolMode) {
+  const server = createServer({
+    apiEndpoint: "http://localhost:3001/client_admin_api/v1",
+    apiKey: "client_admin-test",
+    timeoutMs: 1_000,
+    toolMode,
+  });
+  const protocolClient = new Client({ name: "test", version: "1" });
+  const [clientTransport, serverTransport] =
+    InMemoryTransport.createLinkedPair();
+  await Promise.all([
+    server.connect(serverTransport),
+    protocolClient.connect(clientTransport),
+  ]);
+  return { protocolClient, server };
+}
 
 describe("Surfmeter MCP protocol surface", () => {
   it("lists annotated tools and invokes the API through MCP", async () => {
@@ -47,7 +65,6 @@ describe("Surfmeter MCP protocol surface", () => {
     const tools = await protocolClient.listTools();
     expect(tools.tools.map((tool) => tool.name).sort()).toEqual(
       [
-        "surfmeter_describe_action",
         "surfmeter_execute_destructive_action",
         "surfmeter_execute_read_action",
         "surfmeter_execute_write_action",
@@ -62,15 +79,56 @@ describe("Surfmeter MCP protocol surface", () => {
     expect(
       tools.tools.find((tool) => tool.name === "surfmeter_get_clients"),
     ).toMatchObject({
-      annotations: { readOnlyHint: true, destructiveHint: false },
+      annotations: {
+        readOnlyHint: true,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: true,
+      },
     });
     expect(
       tools.tools.find(
         (tool) => tool.name === "surfmeter_execute_destructive_action",
       ),
     ).toMatchObject({
-      annotations: { readOnlyHint: false, destructiveHint: true },
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+      _meta: { "anthropic/requiresUserInteraction": true },
     });
+    expect(
+      tools.tools.find((tool) => tool.name === "surfmeter_update_client"),
+    ).toMatchObject({
+      annotations: { readOnlyHint: false, idempotentHint: true },
+    });
+    expect(
+      tools.tools
+        .filter((tool) => tool._meta?.["anthropic/alwaysLoad"] === true)
+        .map((tool) => tool.name)
+        .sort(),
+    ).toEqual(
+      [
+        "surfmeter_execute_read_action",
+        "surfmeter_get_clients",
+        "surfmeter_search_actions",
+        "surfmeter_search_measurements",
+      ].sort(),
+    );
+    expect(
+      tools.tools.find((tool) => tool.name === "surfmeter_get_clients")
+        ?.inputSchema.properties?.limit,
+    ).toMatchObject({ maximum: 25, description: "1 to 25, default 20" });
+    for (const tool of tools.tools) {
+      expect(Object.keys(tool.annotations ?? {}).sort(), tool.name).toEqual([
+        "destructiveHint",
+        "idempotentHint",
+        "openWorldHint",
+        "readOnlyHint",
+      ]);
+    }
 
     const result = await protocolClient.callTool({
       name: "surfmeter_get_clients",
@@ -89,6 +147,21 @@ describe("Surfmeter MCP protocol surface", () => {
       name: "surfmeter_search_actions",
       arguments: { query: "disable client" },
     });
+    expect(search.isError).not.toBe(true);
+    const [topHit] = (
+      search.structuredContent as { actions: Array<Record<string, unknown>> }
+    ).actions;
+    expect(topHit).toMatchObject({
+      id: "surfmeter_disable_client",
+      category: "destructive",
+      executor: "surfmeter_execute_destructive_action",
+      input_schema: {
+        type: "object",
+        properties: { id: expect.any(Object) },
+        required: ["id"],
+      },
+    });
+    expect(topHit?.input_schema).not.toHaveProperty("$schema");
     expect(search.content).toContainEqual(
       expect.objectContaining({
         type: "text",
@@ -96,19 +169,299 @@ describe("Surfmeter MCP protocol surface", () => {
       }),
     );
 
-    const description = await protocolClient.callTool({
-      name: "surfmeter_describe_action",
-      arguments: { action_id: "surfmeter_disable_client" },
+    const names = await protocolClient.callTool({
+      name: "surfmeter_search_actions",
+      arguments: { query: "list clients", detail: "names", limit: 1 },
     });
-    expect(description.content).toContainEqual(
-      expect.objectContaining({
-        type: "text",
-        text: expect.stringContaining(
-          '"executor": "surfmeter_execute_destructive_action"',
-        ),
+    expect(names.structuredContent).toEqual({
+      actions: [
+        {
+          id: "surfmeter_list_clients",
+          description: expect.any(String),
+          category: "read",
+          executor: "surfmeter_execute_read_action",
+          parameters: ["offset", "limit", "sort", "order", "fields"],
+          required_parameters: [],
+        },
+      ],
+      total_matches: expect.any(Number),
+    });
+
+    await protocolClient.close();
+    await server.close();
+  });
+
+  it("keeps the server instructions short and mode-specific", async () => {
+    for (const toolMode of ["catalog", "direct"] as const) {
+      const { protocolClient, server } = await connect(toolMode);
+      const instructions = protocolClient.getInstructions() ?? "";
+      expect(instructions.length).toBeGreaterThan(0);
+      expect(instructions.length).toBeLessThan(4096);
+      expect(instructions.startsWith("AVEQ Surfmeter")).toBe(true);
+      expect(instructions.includes("surfmeter_search_actions")).toBe(
+        toolMode === "catalog",
+      );
+      await protocolClient.close();
+      await server.close();
+    }
+  });
+
+  it("ranks catalog actions by name, parameters, and description", async () => {
+    const { protocolClient, server } = await connect("catalog");
+    const expectations: Array<[string, string]> = [
+      ["create a registration key", "surfmeter_create_registration_key"],
+      ["delete webhook", "surfmeter_delete_webhook"],
+      ["license csv", "surfmeter_export_license_usage_csv"],
+      ["rollback schedule config", "surfmeter_rollback_schedule_config"],
+      ["webhook deliveries", "surfmeter_list_webhook_deliveries"],
+      ["surfmeter_get_version", "surfmeter_get_version"],
+      ["fleet health warning", "surfmeter_list_fleet_health"],
+      ["mute anomalies for a probe", "surfmeter_mute_client"],
+      ["list clients", "surfmeter_list_clients"],
+      ["webhook", "surfmeter_list_webhooks"],
+      ["capability", "surfmeter_list_capabilities"],
+      ["isp", "surfmeter_list_isps"],
+    ];
+    for (const [query, expected] of expectations) {
+      const result = await protocolClient.callTool({
+        name: "surfmeter_search_actions",
+        arguments: { query, detail: "names" },
+      });
+      const actions = (
+        result.structuredContent as { actions: { id: string }[] }
+      ).actions;
+      expect(actions[0]?.id, query).toBe(expected);
+    }
+
+    const writes = await protocolClient.callTool({
+      name: "surfmeter_search_actions",
+      arguments: { query: "client", category: "write", limit: 20 },
+    });
+    expect(
+      (
+        writes.structuredContent as { actions: { category: string }[] }
+      ).actions.every(({ category }) => category === "write"),
+    ).toBe(true);
+
+    await protocolClient.close();
+    await server.close();
+  });
+
+  it("returns every action first when searched by exact ID", async () => {
+    const direct = await connect("direct");
+    const names = (await direct.protocolClient.listTools()).tools.map(
+      (tool) => tool.name,
+    );
+    await direct.protocolClient.close();
+    await direct.server.close();
+
+    const { protocolClient, server } = await connect("catalog");
+    for (const name of names) {
+      const result = await protocolClient.callTool({
+        name: "surfmeter_search_actions",
+        arguments: { query: name, limit: 1 },
+      });
+      const [hit] = (
+        result.structuredContent as {
+          actions: Array<{ id: string; input_schema?: unknown }>;
+        }
+      ).actions;
+      expect(hit?.id, name).toBe(name);
+      expect(hit?.input_schema, name).toMatchObject({ type: "object" });
+    }
+    await protocolClient.close();
+    await server.close();
+  });
+
+  it("trims event samples and requests license units by default", async () => {
+    const urls: URL[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request) => {
+        const url = new URL(
+          input instanceof Request ? input.url : input.toString(),
+        );
+        urls.push(url);
+        if (url.pathname.endsWith("/webhooks/event_types")) {
+          return Response.json({
+            groups: ["clients"],
+            event_types: [
+              { type: "client.created", group: "clients", sample: { a: 1 } },
+            ],
+          });
+        }
+        return Response.json({ monthly_usage: [] });
       }),
     );
+    const { protocolClient, server } = await connect("direct");
 
+    const compact = await protocolClient.callTool({
+      name: "surfmeter_list_webhook_event_types",
+      arguments: {},
+    });
+    expect(
+      JSON.parse(
+        compact.content[0]?.type === "text" ? compact.content[0].text : "",
+      ),
+    ).toEqual({
+      groups: ["clients"],
+      event_types: [{ type: "client.created", group: "clients" }],
+    });
+    const full = await protocolClient.callTool({
+      name: "surfmeter_list_webhook_event_types",
+      arguments: { include_samples: true },
+    });
+    expect(
+      full.content[0]?.type === "text" ? full.content[0].text : "",
+    ).toContain('"sample"');
+
+    await protocolClient.callTool({
+      name: "surfmeter_get_license_usage",
+      arguments: { start_time: "2026-12-01T00:00:00Z" },
+    });
+    expect(urls[2]?.searchParams.get("extended")).toBe("true");
+    await protocolClient.callTool({
+      name: "surfmeter_get_license_usage",
+      arguments: { extended: false },
+    });
+    expect(urls[3]?.searchParams.get("extended")).toBe("false");
+
+    await protocolClient.close();
+    await server.close();
+  });
+
+  it("pages CSV exports by row and keeps the header", async () => {
+    const rows = Array.from(
+      { length: 7 },
+      (_, index) => `2026-11,uuid-${index},"tag a\ntag b",video`,
+    );
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(
+        async () =>
+          new Response(["month,uuid,tags,subject", ...rows].join("\r\n"), {
+            headers: { "content-type": "text/csv" },
+          }),
+      ),
+    );
+    const { protocolClient, server } = await connect("catalog");
+
+    const page = await protocolClient.callTool({
+      name: "surfmeter_execute_read_action",
+      arguments: {
+        action_id: "surfmeter_export_license_usage_csv",
+        params: { offset: 5, limit: 5 },
+      },
+    });
+    expect(page.structuredContent).toBeUndefined();
+    expect(
+      JSON.parse(page.content[0]?.type === "text" ? page.content[0].text : ""),
+    ).toEqual({
+      csv: ["month,uuid,tags,subject", rows[5], rows[6]].join("\n"),
+      pagination: {
+        offset: 5,
+        limit: 5,
+        returned: 2,
+        total: 7,
+        has_more: false,
+        next_offset: null,
+      },
+    });
+
+    await protocolClient.close();
+    await server.close();
+  });
+
+  it("registers every catalog action as its own tool in direct mode", async () => {
+    const requests: Array<{ method: string; url: URL }> = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+        requests.push({
+          method: init?.method ?? "GET",
+          url: new URL(input instanceof Request ? input.url : input.toString()),
+        });
+        return Response.json({ clients: [{ id: 1 }] });
+      }),
+    );
+    const { protocolClient, server } = await connect("direct");
+
+    const tools = (await protocolClient.listTools()).tools;
+    const names = tools.map((tool) => tool.name);
+    expect(new Set(names).size).toBe(names.length);
+    expect(names.length).toBeGreaterThan(100);
+    for (const catalogTool of [
+      "surfmeter_search_actions",
+      "surfmeter_execute_read_action",
+      "surfmeter_execute_write_action",
+      "surfmeter_execute_destructive_action",
+      "surfmeter_get_clients",
+      "surfmeter_get_system_status",
+    ]) {
+      expect(names).not.toContain(catalogTool);
+    }
+    expect(
+      tools.find((tool) => tool.name === "surfmeter_disable_client"),
+    ).toMatchObject({
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: true,
+        idempotentHint: false,
+        openWorldHint: true,
+      },
+    });
+    expect(
+      tools.find((tool) => tool.name === "surfmeter_delete_webhook"),
+    ).toMatchObject({
+      annotations: { destructiveHint: true, idempotentHint: true },
+    });
+    expect(
+      tools.find((tool) => tool.name === "surfmeter_get_version"),
+    ).toMatchObject({
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    });
+    expect(
+      tools
+        .filter((tool) => tool._meta?.["anthropic/alwaysLoad"] === true)
+        .map((tool) => tool.name)
+        .sort(),
+    ).toEqual(
+      [
+        "surfmeter_list_clients",
+        "surfmeter_list_fleet_health",
+        "surfmeter_search_anomalies",
+        "surfmeter_search_measurements",
+      ].sort(),
+    );
+    expect(
+      tools.filter(
+        (tool) => tool._meta?.["anthropic/requiresUserInteraction"] === true,
+      ),
+    ).toEqual([]);
+
+    const list = await protocolClient.callTool({
+      name: "surfmeter_list_clients",
+      arguments: { limit: 5 },
+    });
+    expect(list.structuredContent).toMatchObject({
+      clients: [{ id: 1 }],
+      pagination: { limit: 5, total: 1 },
+    });
+
+    const invalid = await protocolClient.callTool({
+      name: "surfmeter_resolve_anomalies",
+      arguments: { anomaly_ids: [] },
+    });
+    expect(invalid.isError).toBe(true);
+    expect(requests).toHaveLength(1);
+
+    const again = await connect("direct");
+    expect(
+      (await again.protocolClient.listTools()).tools.map((t) => t.name),
+    ).toEqual(names);
+
+    await again.protocolClient.close();
+    await again.server.close();
     await protocolClient.close();
     await server.close();
   });
@@ -238,6 +591,19 @@ describe("Surfmeter MCP protocol surface", () => {
       },
     });
 
+    const newest = await protocolClient.callTool({
+      name: "surfmeter_get_clients",
+      arguments: { sort: "id", limit: 3, fields: ["label"] },
+    });
+    expect(newest.structuredContent).toMatchObject({
+      clients: [
+        { id: 45, label: "client-45" },
+        { id: 44, label: "client-44" },
+        { id: 43, label: "client-43" },
+      ],
+      pagination: { total: 45, next_offset: 3 },
+    });
+
     const singleClient = await protocolClient.callTool({
       name: "surfmeter_get_clients",
       arguments: { id: 7 },
@@ -303,6 +669,7 @@ describe("Surfmeter MCP protocol surface", () => {
       ),
     ).toMatchObject({
       client_health_states: { length: 10 },
+      state_counts: { healthy: 5, warning: 30, critical: 0, unknown: 0 },
       pagination: {
         offset: 20,
         limit: 10,

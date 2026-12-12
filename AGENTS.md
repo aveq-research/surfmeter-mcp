@@ -35,22 +35,22 @@ The server is a thin, layered wrapper around one HTTP API. Requests flow `index.
 
 ### The action catalog
 
-This is the central design decision. The management API has well over a hundred operations, but the server advertises only ten MCP tools so that hosts do not have to load a huge tool definition. Everything else lives in an in-memory catalog that the model discovers at runtime.
+This is the central design decision. The management API has well over a hundred operations, but in the default catalog mode the server advertises only nine MCP tools so that hosts do not have to load a huge tool definition. Everything else lives in an in-memory catalog that the model discovers at runtime. `SURFMETER_TOOL_MODE=direct` (parsed in `config.ts`, passed through `createServer()`) instead registers every catalog action as its own tool, for hosts that defer and search tools themselves.
 
 Two registration functions in `tools.ts` control this:
 
-- `register()` adds an action to the catalog. It also registers a live MCP tool, but only when the action's name appears in the `promotedActions` set.
-- `registerActive()` registers a live MCP tool without adding a catalog entry.
+- `register()` adds an action to the catalog. It also registers a live MCP tool when the action's name appears in the `promotedActions` set, or for every action in direct mode.
+- `registerActive()` registers a live MCP tool without adding a catalog entry. It sets all four annotation hints and adds `_meta["anthropic/alwaysLoad"]` for the tools in `alwaysLoadTools`, which has one set per mode.
 
-The ten advertised tools are the three promoted actions plus the seven created in `registerCatalogTools()`. Two of those seven, `surfmeter_get_clients` and `surfmeter_get_system_status`, are consolidated front ends over several catalog actions and have no catalog entry of their own; the granular versions such as `surfmeter_list_clients` and `surfmeter_get_version` remain reachable through the catalog.
+The nine advertised tools in catalog mode are the three promoted actions plus the six created in `registerCatalogTools()`, which direct mode skips entirely. Two of those six, `surfmeter_get_clients` and `surfmeter_get_system_status`, are consolidated front ends over several catalog actions and have no catalog entry of their own; the granular versions such as `surfmeter_list_clients` and `surfmeter_get_version` remain reachable through the catalog.
 
-Each action's `readOnly` and `destructive` flags derive its category — read, write, or destructive — and each category has its own executor tool with its own MCP annotations. `executeCatalogAction()` rejects a mismatch between the action's category and the executor used, and validates `params` against the action's Zod schema before any HTTP request happens.
+Each action's `readOnly` and `destructive` flags derive its category — read, write, or destructive — and each category has its own executor tool with its own MCP annotations. The destructive executor also carries `_meta["anthropic/requiresUserInteraction"]`, so Claude Code cannot approve all destructive actions at once. `executeCatalogAction()` rejects a mismatch between the action's category and the executor used, and validates `params` against the action's Zod schema before any HTTP request happens.
 
-`surfmeter_search_actions` scores actions with a simple keyword match over the action name and description, so an action's description text directly determines whether the model can find it.
+`surfmeter_search_actions` ranks actions with a BM25F-style score over the action name, its parameter names, and its description (`createActionSearch()`), so an action's name and description text directly determine whether the model can find it. Results include each action's JSON input schema by default, which is why there is no separate describe tool.
 
 ### Adding an API operation
 
-Register it in `registerSurfmeterTools()` with a description written for discovery, set `readOnly` and `destructive` correctly since these drive both the executor routing and the host's confirmation behavior, and add a case to `test/mutation-contract.test.ts` if it mutates. That table asserts the exact HTTP method and path of every mutation in order, and destructive actions must also be listed in its `destructiveActions` set. Promoting an action to a live tool means adding it to `promotedActions` and updating the expected tool list in `test/mcp.test.ts`.
+Register it in `registerSurfmeterTools()` with a description written for discovery, set `readOnly` and `destructive` correctly since these drive both the executor routing and the host's confirmation behavior, set `idempotent: true` on PUT, PATCH, and DELETE mutations, and add a case to `test/mutation-contract.test.ts` if it mutates. That table asserts the exact HTTP method and path of every mutation in order, and destructive actions must also be listed in its `destructiveActions` set. The table runs in both tool modes. Promoting an action to a live tool means adding it to `promotedActions` and updating the expected tool list in `test/mcp.test.ts`.
 
 ## Constraints
 

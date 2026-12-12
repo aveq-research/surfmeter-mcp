@@ -1,7 +1,11 @@
+export type ToolMode = "catalog" | "direct";
+
 export interface SurfmeterConfig {
   apiEndpoint: string;
   apiKey: string;
   timeoutMs: number;
+  /** How actions are advertised; defaults to "catalog" when omitted. */
+  toolMode?: ToolMode;
 }
 
 const API_PATH = "/client_admin_api/v1";
@@ -42,6 +46,17 @@ function parseTimeout(value: string | undefined): number {
   return timeout;
 }
 
+function parseToolMode(value: string | undefined): ToolMode {
+  const mode = value?.trim().toLowerCase();
+  if (mode === undefined || mode === "" || mode === "catalog") {
+    return "catalog";
+  }
+  if (mode === "direct") {
+    return "direct";
+  }
+  throw new Error("SURFMETER_TOOL_MODE must be either catalog or direct");
+}
+
 export function loadConfig(
   env: NodeJS.ProcessEnv = process.env,
 ): SurfmeterConfig {
@@ -59,5 +74,6 @@ export function loadConfig(
     apiEndpoint: normalizeApiEndpoint(endpoint),
     apiKey,
     timeoutMs: parseTimeout(env.API_TIMEOUT_MS),
+    toolMode: parseToolMode(env.SURFMETER_TOOL_MODE),
   };
 }

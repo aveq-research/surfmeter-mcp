@@ -479,7 +479,10 @@ afterEach(() => {
 });
 
 describe("mutation tool contracts", () => {
-  it("maps every mutation tool to the intended method and path", async () => {
+  it.each([
+    "catalog",
+    "direct",
+  ] as const)("maps every mutation to the intended method and path in %s mode", async (toolMode) => {
     const requests: Array<{ method: string; path: string }> = [];
     vi.stubGlobal(
       "fetch",
@@ -496,6 +499,7 @@ describe("mutation tool contracts", () => {
       apiEndpoint: "https://example.test/client_admin_api/v1",
       apiKey: "client_admin-test",
       timeoutMs: 1_000,
+      toolMode,
     });
     const protocolClient = new Client({ name: "contracts", version: "1" });
     const [clientTransport, serverTransport] =
@@ -505,16 +509,27 @@ describe("mutation tool contracts", () => {
       protocolClient.connect(clientTransport),
     ]);
 
+    const tools = new Map(
+      (await protocolClient.listTools()).tools.map((tool) => [tool.name, tool]),
+    );
     for (const testCase of cases) {
-      const response = await protocolClient.callTool({
-        name: destructiveActions.has(testCase.name)
-          ? "surfmeter_execute_destructive_action"
-          : "surfmeter_execute_write_action",
-        arguments: {
-          action_id: testCase.name,
-          params: testCase.args,
-        },
-      });
+      const destructive = destructiveActions.has(testCase.name);
+      const response = await protocolClient.callTool(
+        toolMode === "direct"
+          ? { name: testCase.name, arguments: testCase.args }
+          : {
+              name: destructive
+                ? "surfmeter_execute_destructive_action"
+                : "surfmeter_execute_write_action",
+              arguments: { action_id: testCase.name, params: testCase.args },
+            },
+      );
+      if (toolMode === "direct") {
+        expect(
+          tools.get(testCase.name)?.annotations,
+          testCase.name,
+        ).toMatchObject({ readOnlyHint: false, destructiveHint: destructive });
+      }
       expect(
         response.isError,
         `${testCase.name}: ${JSON.stringify(response.content)}`,

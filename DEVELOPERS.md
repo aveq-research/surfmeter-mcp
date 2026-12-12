@@ -36,6 +36,8 @@ Run the isolated unit and MCP protocol tests:
 pnpm test
 ```
 
+The protocol tests build the server in both tool modes. `test/mutation-contract.test.ts` runs its table through the executors in catalog mode and through the per-action tools in direct mode.
+
 ## Integration tests
 
 The integration tests expect a development Surfmeter instance and use read-only requests:

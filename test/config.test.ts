@@ -28,7 +28,22 @@ describe("configuration", () => {
       apiEndpoint: "http://localhost:3001/client_admin_api/v1",
       apiKey: "client_admin-secret",
       timeoutMs: 1500,
+      toolMode: "catalog",
     });
+  });
+
+  it("selects the tool mode", () => {
+    const base = { API_ENDPOINT: "http://localhost", API_KEY: "secret" };
+    expect(loadConfig(base).toolMode).toBe("catalog");
+    expect(
+      loadConfig({ ...base, SURFMETER_TOOL_MODE: "catalog" }).toolMode,
+    ).toBe("catalog");
+    expect(
+      loadConfig({ ...base, SURFMETER_TOOL_MODE: " Direct " }).toolMode,
+    ).toBe("direct");
+    expect(() => loadConfig({ ...base, SURFMETER_TOOL_MODE: "all" })).toThrow(
+      "SURFMETER_TOOL_MODE",
+    );
   });
 
   it("rejects missing and invalid configuration", () => {

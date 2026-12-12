@@ -9,6 +9,7 @@ import type {
 } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 
 import { SurfmeterClient } from "./client.js";
+import type { ToolMode } from "./config.js";
 import { errorResult, successResult } from "./result.js";
 
 type ToolArguments<S extends ZodRawShapeCompat> = ShapeOutput<S>;
@@ -19,9 +20,21 @@ interface ToolOptions<S extends ZodRawShapeCompat> {
   description: string;
   destructive?: boolean;
   handler: (args: ToolArguments<S>) => Promise<unknown> | unknown;
+  /** Repeated calls with the same arguments have no further effect. Defaults to readOnly. */
+  idempotent?: boolean;
+  /** Also return object results as structuredContent; only for shapes this server builds. */
+  structured?: boolean;
   name: string;
   readOnly: boolean;
   schema: S;
+}
+
+interface ActiveToolOptions<S extends ZodRawShapeCompat>
+  extends ToolOptions<S> {
+  meta?: Record<string, unknown>;
+  /** Whether the tool reaches the Surfmeter server. Defaults to true. */
+  openWorld?: boolean;
+  outputSchema?: ZodRawShapeCompat;
 }
 
 interface ActionDefinition {
@@ -32,36 +45,129 @@ interface ActionDefinition {
   schema: ZodRawShapeCompat;
 }
 
-const actionCatalogs = new WeakMap<McpServer, Map<string, ActionDefinition>>();
+interface ToolRegistry {
+  catalog: Map<string, ActionDefinition>;
+  mode: ToolMode;
+}
+
+const registries = new WeakMap<McpServer, ToolRegistry>();
+
+/** Catalog actions that are also advertised as tools in catalog mode. */
 const promotedActions = new Set([
   "surfmeter_search_measurements",
   "surfmeter_search_anomalies",
   "surfmeter_update_client",
 ]);
 
+/**
+ * Tools that hosts with deferred tool loading should load upfront. Claude
+ * Code reads _meta["anthropic/alwaysLoad"]; keep each set at five or fewer.
+ */
+const alwaysLoadTools: Record<ToolMode, ReadonlySet<string>> = {
+  catalog: new Set([
+    "surfmeter_search_actions",
+    "surfmeter_execute_read_action",
+    "surfmeter_get_clients",
+    "surfmeter_search_measurements",
+  ]),
+  direct: new Set([
+    "surfmeter_list_clients",
+    "surfmeter_search_measurements",
+    "surfmeter_search_anomalies",
+    "surfmeter_list_fleet_health",
+  ]),
+};
+
+function registry(server: McpServer): ToolRegistry {
+  const value = registries.get(server);
+  if (!value) {
+    throw new Error("Surfmeter tool registry was not initialized");
+  }
+  return value;
+}
+
+/**
+ * Repeat numeric ranges and defaults in each parameter's description. Some
+ * hosts, Codex among them, show the model a function signature without the
+ * JSON Schema constraints, so the model would otherwise learn a limit only
+ * from a validation error.
+ */
+function describeConstraints<S extends ZodRawShapeCompat>(shape: S): S {
+  return Object.fromEntries(
+    Object.entries(shape).map(([key, field]) => {
+      const zodField = field as z.ZodType;
+      const json = z.toJSONSchema(zodField, {
+        io: "input",
+        unrepresentable: "any",
+      }) as Record<string, unknown>;
+      const hints: string[] = [];
+      const { minimum, maximum } = json;
+      if (typeof maximum === "number") {
+        hints.push(
+          typeof minimum === "number"
+            ? `${minimum} to ${maximum}`
+            : `at most ${maximum}`,
+        );
+      } else if (typeof minimum === "number" && minimum > 0) {
+        hints.push(`at least ${minimum}`);
+      }
+      if (["string", "number", "boolean"].includes(typeof json.default)) {
+        hints.push(`default ${String(json.default)}`);
+      }
+      if (hints.length === 0) {
+        return [key, field];
+      }
+      const description = zodField.description;
+      const hint = hints.join(", ");
+      return [
+        key,
+        zodField.describe(
+          description === undefined
+            ? `${hint[0]?.toUpperCase()}${hint.slice(1)}`
+            : `${description} (${hint})`,
+        ),
+      ];
+    }),
+  ) as S;
+}
+
 function registerActive<S extends ZodRawShapeCompat>(
   server: McpServer,
-  options: ToolOptions<S>,
+  options: ActiveToolOptions<S>,
 ): void {
   const callback = async (args: ToolArguments<S>) => {
     try {
-      return successResult(await options.handler(args as ToolArguments<S>));
+      return successResult(
+        await options.handler(args as ToolArguments<S>),
+        options.structured ?? options.outputSchema !== undefined,
+      );
     } catch (error) {
       return errorResult(error);
     }
+  };
+
+  const meta = {
+    ...(alwaysLoadTools[registry(server).mode].has(options.name)
+      ? { "anthropic/alwaysLoad": true }
+      : {}),
+    ...options.meta,
   };
 
   server.registerTool(
     options.name,
     {
       description: options.description,
-      inputSchema: options.schema,
+      inputSchema: describeConstraints(options.schema),
+      ...(options.outputSchema === undefined
+        ? {}
+        : { outputSchema: options.outputSchema }),
       annotations: {
         readOnlyHint: options.readOnly,
         destructiveHint: options.destructive ?? false,
-        idempotentHint: options.readOnly,
-        openWorldHint: true,
+        idempotentHint: options.idempotent ?? options.readOnly,
+        openWorldHint: options.openWorld ?? true,
       },
+      ...(Object.keys(meta).length === 0 ? {} : { _meta: meta }),
     },
     callback as unknown as ToolCallback<S>,
   );
@@ -71,10 +177,7 @@ function register<S extends ZodRawShapeCompat>(
   server: McpServer,
   options: ToolOptions<S>,
 ): void {
-  const catalog = actionCatalogs.get(server);
-  if (!catalog) {
-    throw new Error("Surfmeter action catalog was not initialized");
-  }
+  const { catalog, mode } = registry(server);
 
   catalog.set(options.name, {
     category: options.readOnly
@@ -90,7 +193,7 @@ function register<S extends ZodRawShapeCompat>(
     schema: options.schema,
   });
 
-  if (promotedActions.has(options.name)) {
+  if (mode === "direct" || promotedActions.has(options.name)) {
     registerActive(server, options);
   }
 }
@@ -104,9 +207,51 @@ const role = z.enum(["org_admin", "admin", "editor", "viewer"]);
 const keyKind = z.enum(["export", "client_analytics", "client_admin"]);
 const clientPageLimit = z.number().int().min(1).max(25).default(20);
 const clientPageOffset = z.number().int().nonnegative().default(0);
+const clientSortFields = [
+  "id",
+  "label",
+  "created_at",
+  "updated_at",
+  "last_seen_at",
+  "last_measurement_at",
+] as const;
+const clientListOptions = {
+  sort: z
+    .enum(clientSortFields)
+    .optional()
+    .describe(
+      "Sort the whole list before paging, for example created_at for the newest clients; empty values sort last. Unsorted lists keep the server's order, which is not chronological",
+    ),
+  order: z.enum(["asc", "desc"]).default("desc"),
+  fields: z
+    .array(z.string().min(1))
+    .min(1)
+    .optional()
+    .describe(
+      "Return only these top-level client fields, such as id, uuid, label, type, tags, created_at, last_seen_at, offline; id is always included. Full records are large because they embed the registration key and delivered configs",
+    ),
+};
 const fleetHealthState = z.enum(["healthy", "warning", "critical", "unknown"]);
 const systemStatusLimit = z.number().int().min(1).max(100).default(20);
 const jsonObject = z.record(z.string(), z.unknown());
+const licenseStart = z
+  .string()
+  .optional()
+  .describe(
+    "ISO 8601 time; usage is grouped by calendar month (UTC), so use the first of a month. Omitted, the range starts at the first billable activity",
+  );
+const licenseExtended = z
+  .boolean()
+  .default(true)
+  .describe(
+    "Include license units, the billing figure, with per-subject and per-registration-key breakdowns; false returns only unique client counts",
+  );
+const licenseEnd = z
+  .string()
+  .optional()
+  .describe(
+    "ISO 8601 time within the last month to include. Omitted, the range ends with the current month",
+  );
 const searchBody = z
   .union([jsonObject, z.string().min(2)])
   .describe(
@@ -156,10 +301,53 @@ async function data(
   return (await client.request(request)).data;
 }
 
+interface ClientListOptions {
+  fields?: string[] | undefined;
+  order?: "asc" | "desc" | undefined;
+  sort?: (typeof clientSortFields)[number] | undefined;
+}
+
+function compareValues(left: unknown, right: unknown): number {
+  if (typeof left === "number" && typeof right === "number") {
+    return left - right;
+  }
+  return String(left).localeCompare(String(right));
+}
+
+function sortRecords(
+  records: unknown[],
+  key: string,
+  order: "asc" | "desc",
+): unknown[] {
+  const value = (record: unknown) =>
+    typeof record === "object" && record !== null
+      ? (record as Record<string, unknown>)[key]
+      : undefined;
+  const present = records.filter((record) => value(record) != null);
+  const missing = records.filter((record) => value(record) == null);
+  present.sort((left, right) => {
+    const result = compareValues(value(left), value(right));
+    return order === "asc" ? result : -result;
+  });
+  return [...present, ...missing];
+}
+
+function pickFields(records: unknown[], fields: string[]): unknown[] {
+  const keys = new Set(["id", ...fields]);
+  return records.map((record) =>
+    typeof record === "object" && record !== null
+      ? Object.fromEntries(
+          Object.entries(record).filter(([key]) => keys.has(key)),
+        )
+      : record,
+  );
+}
+
 async function clientPage(
   client: SurfmeterClient,
   offset: number,
   limit: number,
+  options: ClientListOptions = {},
 ): Promise<unknown> {
   const response = await data(client, { path: "clients" });
   if (
@@ -173,7 +361,13 @@ async function clientPage(
     );
   }
 
-  const clients = response.clients.slice(offset, offset + limit);
+  const ordered =
+    options.sort === undefined
+      ? response.clients
+      : sortRecords(response.clients, options.sort, options.order ?? "desc");
+  const page = ordered.slice(offset, offset + limit);
+  const clients =
+    options.fields === undefined ? page : pickFields(page, options.fields);
   const total = response.clients.length;
   const nextOffset =
     offset + clients.length < total ? offset + clients.length : null;
@@ -211,6 +405,19 @@ async function fleetHealthPage(
   }
 
   const allStates = response.client_health_states;
+  const stateCounts: Record<string, number> = {
+    healthy: 0,
+    warning: 0,
+    critical: 0,
+    unknown: 0,
+  };
+  for (const entry of allStates) {
+    const entryState =
+      typeof entry === "object" && entry !== null && "state" in entry
+        ? String(entry.state)
+        : "unknown";
+    stateCounts[entryState] = (stateCounts[entryState] ?? 0) + 1;
+  }
   const matchingStates =
     state === undefined
       ? allStates
@@ -228,6 +435,7 @@ async function fleetHealthPage(
   return {
     ...response,
     client_health_states: page,
+    state_counts: stateCounts,
     pagination: {
       offset,
       limit,
@@ -240,6 +448,70 @@ async function fleetHealthPage(
   };
 }
 
+/** Split CSV text into records, keeping line breaks inside quoted fields. */
+export function splitCsvRecords(text: string): string[] {
+  const records: string[] = [];
+  let start = 0;
+  let quoted = false;
+  for (let index = 0; index < text.length; index += 1) {
+    const character = text[index];
+    if (character === '"') {
+      quoted = !quoted;
+    } else if (character === "\n" && !quoted) {
+      records.push(text.slice(start, index).replace(/\r$/, ""));
+      start = index + 1;
+    }
+  }
+  if (start < text.length) {
+    records.push(text.slice(start).replace(/\r$/, ""));
+  }
+  return records.filter((record) => record.length > 0);
+}
+
+function csvPage(response: unknown, offset: number, limit: number): unknown {
+  if (typeof response !== "string") {
+    return response;
+  }
+
+  const [header, ...rows] = splitCsvRecords(response);
+  const page = rows.slice(offset, offset + limit);
+  const nextOffset =
+    offset + page.length < rows.length ? offset + page.length : null;
+
+  return {
+    csv: [header ?? "", ...page].join("\n"),
+    pagination: {
+      offset,
+      limit,
+      returned: page.length,
+      total: rows.length,
+      has_more: nextOffset !== null,
+      next_offset: nextOffset,
+    },
+  };
+}
+
+function withoutEventSamples(response: unknown): unknown {
+  if (
+    typeof response !== "object" ||
+    response === null ||
+    !("event_types" in response) ||
+    !Array.isArray(response.event_types)
+  ) {
+    return response;
+  }
+  return {
+    ...response,
+    event_types: response.event_types.map((entry: unknown) => {
+      if (typeof entry !== "object" || entry === null) {
+        return entry;
+      }
+      const { sample: _sample, ...rest } = entry as Record<string, unknown>;
+      return rest;
+    }),
+  };
+}
+
 function apiKeyPath(kind: z.infer<typeof keyKind>): string {
   return `${kind}_api_keys`;
 }
@@ -247,9 +519,10 @@ function apiKeyPath(kind: z.infer<typeof keyKind>): string {
 export function registerSurfmeterTools(
   server: McpServer,
   client: SurfmeterClient,
+  mode: ToolMode = "catalog",
 ): void {
   const catalog = new Map<string, ActionDefinition>();
-  actionCatalogs.set(server, catalog);
+  registries.set(server, { catalog, mode });
 
   register(server, {
     name: "surfmeter_get_version",
@@ -269,11 +542,11 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_get_license_usage",
     description:
-      "Get monthly license usage. Use extended=true for license units and per-subject or registration-key distribution.",
+      "Get monthly license usage, one entry per calendar month, with license units (the billing figure), unique clients, and per-subject and per-registration-key breakdowns. Without start_time and end_time it covers every month since the first activity.",
     schema: {
-      start_time: z.string().optional(),
-      end_time: z.string().optional(),
-      extended: z.boolean().optional(),
+      start_time: licenseStart,
+      end_time: licenseEnd,
+      extended: licenseExtended,
       registration_key_id: numericId.optional(),
     },
     readOnly: true,
@@ -282,13 +555,21 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_export_license_usage_csv",
     description:
-      "Export license usage per month, client UUID, client tags, and subject as CSV text.",
+      "Export license usage per month, client UUID, client tags, and subject as CSV. Without start_time and end_time it covers every month. Returns one page of rows (default 200) with the header repeated on every page. A single page is incomplete whenever pagination.has_more is true: follow pagination.next_offset until null before summing or reporting totals, or use surfmeter_get_license_usage for aggregated totals.",
     schema: {
-      start_time: z.string().optional(),
-      end_time: z.string().optional(),
+      start_time: licenseStart,
+      end_time: licenseEnd,
+      offset: z.number().int().nonnegative().default(0),
+      limit: z.number().int().min(1).max(1000).default(200),
     },
     readOnly: true,
-    handler: (query) => data(client, { path: "license_usage/export", query }),
+    structured: true,
+    handler: async ({ offset, limit, ...query }) =>
+      csvPage(
+        await data(client, { path: "license_usage/export", query }),
+        offset,
+        limit,
+      ),
   });
   register(server, {
     name: "surfmeter_list_software_downloads",
@@ -302,10 +583,16 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_list_clients",
     description:
-      "List a bounded page of owned and shared Surfmeter clients visible to the current API key. Follow pagination.next_offset until null to read every client.",
-    schema: { offset: clientPageOffset, limit: clientPageLimit },
+      "List a bounded page of owned and shared Surfmeter clients visible to the current API key. Use sort and order for questions such as the newest or most recently seen clients, and fields to keep records small. Follow pagination.next_offset until null to read every client.",
+    schema: {
+      offset: clientPageOffset,
+      limit: clientPageLimit,
+      ...clientListOptions,
+    },
     readOnly: true,
-    handler: ({ offset, limit }) => clientPage(client, offset, limit),
+    structured: true,
+    handler: ({ offset, limit, ...options }) =>
+      clientPage(client, offset, limit, options),
   });
   register(server, {
     name: "surfmeter_get_client",
@@ -338,6 +625,7 @@ export function registerSurfmeterTools(
       client_group_ids: z.array(numericId).optional(),
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, { method: "PUT", path: `clients/${id}`, body }),
   });
@@ -383,6 +671,7 @@ export function registerSurfmeterTools(
         .describe("Service credentials this client receives"),
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, { method: "PUT", path: `clients/${id}`, body }),
   });
@@ -411,6 +700,7 @@ export function registerSurfmeterTools(
       system_health_notifications_muted: z.boolean().optional(),
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, {
         method: "PATCH",
@@ -422,13 +712,14 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_list_fleet_health",
     description:
-      "List a bounded page of client fleet-health evaluations. Optionally filter by healthy, warning, critical, or unknown state before pagination. Entries marked stale have not reported system status within stale_after_minutes.",
+      "List a bounded page of client fleet-health evaluations. state_counts always gives the number of clients in each state across the whole fleet, so a summary needs one call with limit 1. Optionally filter by healthy, warning, critical, or unknown state before pagination. Entries marked stale have not reported system status within stale_after_minutes.",
     schema: {
       state: fleetHealthState.optional(),
       offset: clientPageOffset,
       limit: clientPageLimit,
     },
     readOnly: true,
+    structured: true,
     handler: ({ state, offset, limit }) =>
       fleetHealthPage(client, offset, limit, state),
   });
@@ -483,6 +774,7 @@ export function registerSurfmeterTools(
       client_ids: z.array(numericId).optional(),
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, { method: "PUT", path: `client_groups/${id}`, body }),
   });
@@ -491,6 +783,7 @@ export function registerSurfmeterTools(
     description: "Permanently delete a client group.",
     schema: { id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id }) =>
       data(client, { method: "DELETE", path: `client_groups/${id}` }),
@@ -554,6 +847,7 @@ export function registerSurfmeterTools(
       ...ispContractFields,
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ client_id, id, ...isp_contract }) =>
       data(client, {
         method: "PUT",
@@ -566,6 +860,7 @@ export function registerSurfmeterTools(
     description: "Permanently remove an ISP contract from a client.",
     schema: { client_id: id, id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ client_id, id }) =>
       data(client, {
@@ -619,6 +914,7 @@ export function registerSurfmeterTools(
       is_vpn: ispFields.is_vpn,
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...isp }) =>
       data(client, { method: "PUT", path: `isps/${id}`, body: { isp } }),
   });
@@ -641,6 +937,7 @@ export function registerSurfmeterTools(
     description: "Permanently delete an ISP that is safe to remove.",
     schema: { id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id }) => data(client, { method: "DELETE", path: `isps/${id}` }),
   });
@@ -692,6 +989,7 @@ export function registerSurfmeterTools(
       notification_config: notificationConfig,
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, {
         method: "PUT",
@@ -716,6 +1014,7 @@ export function registerSurfmeterTools(
     description: "Cancel a dashboard user's pending email change.",
     schema: { id: numericId },
     readOnly: false,
+    idempotent: true,
     handler: ({ id }) =>
       data(client, {
         method: "DELETE",
@@ -728,6 +1027,7 @@ export function registerSurfmeterTools(
       "Permanently delete a dashboard user. Requires org_admin and cannot target the current user.",
     schema: { id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id }) =>
       data(client, {
@@ -773,6 +1073,7 @@ export function registerSurfmeterTools(
     description: "Permanently revoke an API key.",
     schema: { kind: keyKind, id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ kind, id }) =>
       data(client, {
@@ -782,12 +1083,36 @@ export function registerSurfmeterTools(
   });
 
   const registrationKeyFields = {
-    comment: nullableString,
-    valid_until: nullableString,
-    num_registrations_left: z.number().int().nullable().optional(),
-    capability_id: numericId.nullable().optional(),
-    usage_limit_days: z.number().int().nonnegative().nullable().optional(),
-    testing: z.boolean().nullable().optional(),
+    comment: nullableString.describe("Free-text note shown in the key list"),
+    valid_until: nullableString.describe(
+      "ISO 8601 expiry time; the server defaults to 100 years",
+    ),
+    num_registrations_left: z
+      .number()
+      .int()
+      .nullable()
+      .optional()
+      .describe("Remaining client registrations; -1 means unlimited"),
+    capability_id: numericId
+      .nullable()
+      .optional()
+      .describe(
+        "Capability that registered clients receive, from surfmeter_list_capabilities",
+      ),
+    usage_limit_days: z
+      .number()
+      .int()
+      .nonnegative()
+      .nullable()
+      .optional()
+      .describe(
+        "Days each registered client may measure after registering; 0 or null means no limit",
+      ),
+    testing: z
+      .boolean()
+      .nullable()
+      .optional()
+      .describe("Mark the key as a test key"),
     allowed_client_types: z
       .array(z.string())
       .optional()
@@ -821,6 +1146,7 @@ export function registerSurfmeterTools(
     description: "Update a client registration key's limits and metadata.",
     schema: { id: numericId, ...registrationKeyFields },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, {
         method: "PUT",
@@ -833,6 +1159,7 @@ export function registerSurfmeterTools(
     description: "Permanently revoke a client registration key.",
     schema: { id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id }) =>
       data(client, {
@@ -888,6 +1215,7 @@ export function registerSurfmeterTools(
         capabilityFields.forbidden_measurement_subjects,
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, { method: "PUT", path: `capabilities/${id}`, body }),
   });
@@ -897,6 +1225,7 @@ export function registerSurfmeterTools(
       "Permanently delete a capability profile. The API rejects unsafe deletion when dependencies prevent it.",
     schema: { id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id }) =>
       data(client, { method: "DELETE", path: `capabilities/${id}` }),
@@ -905,7 +1234,7 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_search_measurements",
     description:
-      "Search and aggregate measurement documents with Elasticsearch Query DSL. Prefer filters and aggregations server-side; use .keyword for exact text fields.",
+      "Search and aggregate measurement documents with Elasticsearch Query DSL. Prefer filters and aggregations server-side; use .keyword for exact text fields. Common fields: @timestamp, type (WebMeasurement, VideoMeasurement, ...), client.uuid, client.label, client.tags, client.type, study.subject, domain.",
     schema: {
       ...searchOptions,
       index_scope: z
@@ -920,7 +1249,7 @@ export function registerSurfmeterTools(
         ])
         .optional()
         .describe(
-          "Limit the search to one measurement index family; error_events holds player errors of client-analytics sessions",
+          "Limit the search to one measurement index family. Omitted, the search covers every measurement family but not error_events, which holds player errors of client-analytics sessions",
         ),
       scroll: z
         .string()
@@ -1001,7 +1330,7 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_search_anomalies",
     description:
-      "Search and aggregate anomaly episode documents with Elasticsearch Query DSL. Use .keyword for exact text fields.",
+      "Search and aggregate anomaly episode documents with Elasticsearch Query DSL. Use .keyword for exact text fields. Common fields: @timestamp, first_seen_at, last_seen_at, resolved_at, status, severity, measurement_type, statistic_name, subject, client_uuid, client_label, client_tags, isp_name, country.",
     schema: searchOptions,
     readOnly: true,
     handler: (body) =>
@@ -1023,6 +1352,7 @@ export function registerSurfmeterTools(
       "Resolve up to 500 anomaly episodes by Elasticsearch document ID. Already-resolved and unknown IDs are harmless no-ops.",
     schema: { anomaly_ids: z.array(z.string().min(1)).min(1).max(500) },
     readOnly: false,
+    idempotent: true,
     handler: (body) =>
       data(client, {
         method: "PATCH",
@@ -1089,6 +1419,7 @@ export function registerSurfmeterTools(
       "Change an anomaly override's level. Scope changes require delete and recreate.",
     schema: { id: numericId, level: anomalyLevel },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, level }) =>
       data(client, {
         method: "PUT",
@@ -1118,6 +1449,7 @@ export function registerSurfmeterTools(
     description: "Permanently delete one anomaly-detection override.",
     schema: { id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id }) =>
       data(client, {
@@ -1131,6 +1463,7 @@ export function registerSurfmeterTools(
       "Permanently delete selected anomaly overrides, or all overrides when ids is omitted or empty.",
     schema: { ids: z.array(numericId).optional() },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: (body) =>
       data(client, {
@@ -1174,6 +1507,7 @@ export function registerSurfmeterTools(
         ),
     },
     readOnly: false,
+    idempotent: true,
     handler: (body) =>
       data(client, { method: "PUT", path: "data_owner/settings", body }),
   });
@@ -1192,6 +1526,7 @@ export function registerSurfmeterTools(
       "Set organization-wide anomaly sensitivity to low, medium, or high.",
     schema: { sensitivity: z.enum(["low", "medium", "high"]) },
     readOnly: false,
+    idempotent: true,
     handler: (body) =>
       data(client, {
         method: "PUT",
@@ -1232,6 +1567,7 @@ export function registerSurfmeterTools(
       "Partially update organization CPU, memory, and disk warning or critical percentages, or switch health detection per metric on or off. Null restores a server default; warning must remain below critical.",
     schema: degradedDetectionConfig,
     readOnly: false,
+    idempotent: true,
     handler: (body) =>
       data(client, {
         method: "PUT",
@@ -1253,6 +1589,7 @@ export function registerSurfmeterTools(
       "Replace the organization's whole KPI grading threshold override map. Read the current map first and send it complete; an empty object removes all overrides. Requires org_admin.",
     schema: { kpi_threshold_overrides: jsonObject },
     readOnly: false,
+    idempotent: true,
     handler: (body) =>
       data(client, {
         method: "PUT",
@@ -1330,7 +1667,9 @@ export function registerSurfmeterTools(
 
   registerWebhookActions(server, client);
   registerConfigurationActions(server, client);
-  registerCatalogTools(server, client, catalog);
+  if (mode === "catalog") {
+    registerCatalogTools(server, client, catalog);
+  }
 }
 
 const webhookFilters = z
@@ -1374,15 +1713,27 @@ function registerWebhookActions(
   register(server, {
     name: "surfmeter_list_webhook_event_types",
     description:
-      "List the outgoing webhook event types, such as anomaly, client offline, health, and study failure events, with sample payloads.",
-    schema: {},
+      "List the outgoing webhook event types, such as anomaly, client offline, health, and study failure events, with their groups, descriptions, and filters, plus the filter values that webhooks accept.",
+    schema: {
+      include_samples: z
+        .boolean()
+        .default(false)
+        .describe(
+          "Include each event type's sample payload; these make the result about ten times larger",
+        ),
+    },
     readOnly: true,
-    handler: () => data(client, { path: "webhooks/event_types" }),
+    handler: async ({ include_samples }) =>
+      include_samples
+        ? data(client, { path: "webhooks/event_types" })
+        : withoutEventSamples(
+            await data(client, { path: "webhooks/event_types" }),
+          ),
   });
   register(server, {
     name: "surfmeter_list_webhooks",
     description:
-      "List outgoing webhook endpoints, including Slack and Microsoft Teams notifications. Requires admin.",
+      "List outgoing webhook endpoints, including Slack and Microsoft Teams notifications. enabled is the user's setting; active is false when the server auto-disabled the endpoint after repeated failures (see auto_disabled_reason). Requires admin.",
     schema: {},
     readOnly: true,
     handler: () => data(client, { path: "webhooks" }),
@@ -1419,6 +1770,7 @@ function registerWebhookActions(
       headers: webhookFields.headers,
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, { method: "PUT", path: `webhooks/${id}`, body }),
   });
@@ -1428,6 +1780,7 @@ function registerWebhookActions(
       "Permanently delete an outgoing webhook endpoint and its delivery log.",
     schema: { id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id }) =>
       data(client, { method: "DELETE", path: `webhooks/${id}` }),
@@ -1617,6 +1970,7 @@ function registerConfigurationActions(
       credential: studyCredential,
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, { method: "PUT", path: `study_descriptions/${id}`, body }),
   });
@@ -1626,6 +1980,7 @@ function registerConfigurationActions(
       "Permanently delete a study description. Refused while measurement config versions reference it.",
     schema: { id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id }) =>
       data(client, { method: "DELETE", path: `study_descriptions/${id}` }),
@@ -1671,6 +2026,7 @@ function registerConfigurationActions(
       password: z.string().optional(),
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, { method: "PUT", path: `service_credentials/${id}`, body }),
   });
@@ -1680,6 +2036,7 @@ function registerConfigurationActions(
       "Permanently delete a service credential. Probes stop receiving that login.",
     schema: { id: numericId },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id }) =>
       data(client, { method: "DELETE", path: `service_credentials/${id}` }),
@@ -1749,6 +2106,7 @@ function registerConfigurationActions(
       study_description_version_ids: z.array(numericId).optional(),
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, { method: "PUT", path: `public_configs/${id}`, body }),
   });
@@ -1789,6 +2147,7 @@ function registerConfigurationActions(
       "Permanently delete a measurement config and its versions. Refused while clients or schedule configs use it; force=true is needed if it is published.",
     schema: { id: numericId, force: forceDelete },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id, force }) =>
       data(client, {
@@ -1891,6 +2250,7 @@ function registerConfigurationActions(
       ...scheduleContent,
     },
     readOnly: false,
+    idempotent: true,
     handler: ({ id, ...body }) =>
       data(client, { method: "PUT", path: `automator_configs/${id}`, body }),
   });
@@ -1934,6 +2294,7 @@ function registerConfigurationActions(
       "Permanently delete a schedule config and its versions. Refused while clients use it; force=true is needed if it is published.",
     schema: { id: numericId, force: forceDelete },
     readOnly: false,
+    idempotent: true,
     destructive: true,
     handler: ({ id, force }) =>
       data(client, {
@@ -1956,66 +2317,213 @@ function actionExecutor(category: ActionCategory): string {
 }
 
 function actionSchema(action: ActionDefinition): Record<string, unknown> {
-  return z.toJSONSchema(z.object(action.schema as z.ZodRawShape)) as Record<
-    string,
-    unknown
-  >;
+  const { $schema: _dialect, ...schema } = z.toJSONSchema(
+    z.object(action.schema as z.ZodRawShape),
+    { io: "input" },
+  ) as Record<string, unknown>;
+  return schema;
 }
 
-function actionSummary(action: ActionDefinition, detailed = false) {
+function actionParameters(action: ActionDefinition): string[] {
+  return Object.keys(action.schema);
+}
+
+function actionSummary(action: ActionDefinition, withSchema: boolean) {
   const schema = actionSchema(action);
-  const summary = {
+  return {
     id: action.name,
     description: action.description,
     category: action.category,
     executor: actionExecutor(action.category),
-    parameters: Object.keys(
-      (schema.properties as Record<string, unknown> | undefined) ?? {},
-    ),
-    required_parameters: schema.required ?? [],
+    ...(withSchema
+      ? { input_schema: schema }
+      : {
+          parameters: actionParameters(action),
+          required_parameters: (schema.required as string[] | undefined) ?? [],
+        }),
   };
-  return detailed ? { ...summary, input_schema: schema } : summary;
 }
 
-function searchScore(action: ActionDefinition, query: string): number {
-  const normalizedQuery = query
-    .toLowerCase()
-    .replace(/[^a-z0-9]+/g, " ")
-    .trim();
-  const stopWords = new Set([
-    "a",
-    "an",
-    "and",
-    "for",
-    "i",
-    "of",
-    "the",
-    "to",
-    "want",
-    "with",
-  ]);
-  const terms = normalizedQuery
-    .split(/\s+/)
-    .filter((term) => term.length > 1 && !stopWords.has(term));
-  const name = action.name.toLowerCase().replace(/[^a-z0-9]+/g, " ");
-  const description = action.description.toLowerCase();
+const searchStopWords = new Set([
+  "a",
+  "all",
+  "an",
+  "and",
+  "by",
+  "for",
+  "from",
+  "how",
+  "i",
+  "in",
+  "is",
+  "it",
+  "me",
+  "my",
+  "of",
+  "on",
+  "or",
+  "surfmeter",
+  "the",
+  "to",
+  "want",
+  "with",
+]);
 
-  let score = 0;
-  if (name.includes(normalizedQuery)) {
-    score += 20;
+function stem(token: string): string {
+  if (token.length > 4 && token.endsWith("ies")) {
+    return `${token.slice(0, -3)}y`;
   }
-  if (description.includes(normalizedQuery)) {
-    score += 12;
+  if (token.length > 3 && token.endsWith("s") && !token.endsWith("ss")) {
+    return token.slice(0, -1);
   }
-  for (const term of terms) {
-    if (name.includes(term)) {
-      score += 5;
-    }
-    if (description.includes(term)) {
-      score += 2;
-    }
-  }
-  return score;
+  return token;
+}
+
+function searchTokens(text: string): string[] {
+  return text
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length > 1 && !searchStopWords.has(token))
+    .map(stem);
+}
+
+type SearchField = "name" | "parameters" | "description";
+
+/** Field weights for the BM25F-style score: the name says most about intent. */
+const searchFieldWeights: Record<SearchField, number> = {
+  name: 3,
+  parameters: 0.5,
+  description: 1,
+};
+
+interface SearchDocument {
+  action: ActionDefinition;
+  verb: string;
+  fields: Record<SearchField, string[]>;
+  phrase: { description: string; name: string };
+}
+
+/**
+ * Rank catalog actions for a free-text query with a BM25F-style score over
+ * the action name, its parameter names, and its description. A token that
+ * starts with a query term of three or more characters counts as half a
+ * match, so "config" also finds "configuration".
+ */
+export function createActionSearch(actions: Iterable<ActionDefinition>) {
+  const documents: SearchDocument[] = [...actions].map((action) => ({
+    action,
+    verb: action.name.split("_")[1] ?? "",
+    fields: {
+      name: searchTokens(action.name),
+      parameters: actionParameters(action).flatMap(searchTokens),
+      description: searchTokens(action.description),
+    },
+    phrase: {
+      name: ` ${searchTokens(action.name).join(" ")} `,
+      description: action.description.toLowerCase(),
+    },
+  }));
+  const actionVerbs = new Set(documents.map((doc) => stem(doc.verb)));
+  const overviewBonus: Record<string, number> = { list: 3, get: 1.5 };
+  const fields = Object.keys(searchFieldWeights) as SearchField[];
+  const averageLength = Object.fromEntries(
+    fields.map((field) => [
+      field,
+      documents.reduce((sum, doc) => sum + doc.fields[field].length, 0) /
+        Math.max(documents.length, 1) || 1,
+    ]),
+  ) as Record<SearchField, number>;
+  const k1 = 1.2;
+  const b = 0.75;
+
+  const matches = (tokens: string[], term: string): number =>
+    tokens.reduce(
+      (count, token) =>
+        count +
+        (token === term
+          ? 1
+          : term.length >= 3 && token.startsWith(term)
+            ? 0.5
+            : 0),
+      0,
+    );
+
+  return (query: string, category?: ActionCategory) => {
+    const exact = documents.find(
+      (doc) =>
+        doc.action.name === query.trim() &&
+        (category === undefined || doc.action.category === category),
+    );
+    const terms = [...new Set(searchTokens(query))];
+    // A query that names only a resource ("webhooks", "isp") gets that
+    // resource's overview first: list before get before the mutations.
+    const queryPhrase = ` ${searchTokens(query).join(" ")} `;
+    const resourceOnly = !terms.some((term) => actionVerbs.has(term));
+    const normalizedQuery = query
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, " ")
+      .trim();
+    const candidates = documents.filter(
+      (doc) => category === undefined || doc.action.category === category,
+    );
+    const idf = new Map(
+      terms.map((term) => {
+        const frequency = documents.filter((doc) =>
+          fields.some((field) => matches(doc.fields[field], term) > 0),
+        ).length;
+        return [
+          term,
+          Math.log(
+            1 + (documents.length - frequency + 0.5) / (frequency + 0.5),
+          ),
+        ];
+      }),
+    );
+
+    return candidates
+      .map((doc) => {
+        let score = 0;
+        for (const term of terms) {
+          let weighted = 0;
+          for (const field of fields) {
+            const tokens = doc.fields[field];
+            const frequency = matches(tokens, term);
+            if (frequency > 0) {
+              weighted +=
+                (searchFieldWeights[field] * frequency) /
+                (1 - b + (b * tokens.length) / averageLength[field]);
+            }
+          }
+          score +=
+            ((idf.get(term) ?? 0) * weighted * (k1 + 1)) / (weighted + k1);
+        }
+        if (score > 0 && resourceOnly) {
+          score += overviewBonus[doc.verb] ?? 0;
+        }
+        if (normalizedQuery.length > 0) {
+          if (queryPhrase.length > 2 && doc.phrase.name.includes(queryPhrase)) {
+            // A name that is exactly the query beats a longer one containing it.
+            score += doc.phrase.name === queryPhrase ? 15 : 10;
+          }
+          if (doc.phrase.description.includes(normalizedQuery)) {
+            score += 3;
+          }
+        }
+        return { action: doc.action, score };
+      })
+      .filter(({ score }) => score > 0)
+      .sort(
+        (left, right) =>
+          right.score - left.score ||
+          left.action.name.localeCompare(right.action.name),
+      )
+      .map(({ action }) => action)
+      .filter((action) => action !== exact?.action)
+      .reduce<ActionDefinition[]>(
+        (ranked, action) => [...ranked, action],
+        exact === undefined ? [] : [exact.action],
+      );
+  };
 }
 
 async function executeCatalogAction(
@@ -2055,23 +2563,25 @@ function registerCatalogTools(
   registerActive(server, {
     name: "surfmeter_get_clients",
     description:
-      "Get one Surfmeter client when id is supplied, or list a bounded page of visible clients. List responses include total and next_offset pagination metadata.",
+      "Get one Surfmeter client when id is supplied, or list a bounded page of visible clients. Use sort and order for questions such as the newest or most recently seen clients, and fields to keep records small. List responses include total and next_offset pagination metadata.",
     schema: {
       id: id.optional(),
       offset: clientPageOffset,
       limit: clientPageLimit,
+      ...clientListOptions,
     },
     readOnly: true,
-    handler: ({ id, offset, limit }) =>
+    structured: true,
+    handler: ({ id, offset, limit, ...options }) =>
       id === undefined
-        ? clientPage(client, offset, limit)
+        ? clientPage(client, offset, limit, options)
         : data(client, { path: `clients/${id}` }),
   });
 
   registerActive(server, {
     name: "surfmeter_get_system_status",
     description:
-      "Read server metadata, license usage, fleet health, one client's status history, detection thresholds, or Surfmeter AI status.",
+      "Read server metadata, license usage, fleet health, one client's status history, detection thresholds, or Surfmeter AI status. fleet_health includes state_counts for the whole fleet.",
     schema: {
       resource: z.enum([
         "version",
@@ -2082,14 +2592,21 @@ function registerCatalogTools(
         "degraded_detection_config",
         "ai_status",
       ]),
-      start_time: z.string().optional(),
-      end_time: z.string().optional(),
-      extended: z.boolean().optional(),
+      start_time: z
+        .string()
+        .optional()
+        .describe(
+          "ISO 8601 time. license_usage groups by calendar month and covers every month when omitted",
+        ),
+      end_time: z.string().optional().describe("ISO 8601 time"),
+      extended: licenseExtended,
       registration_key_id: numericId.optional(),
       client_id: numericId.optional(),
       state: fleetHealthState.optional(),
       offset: clientPageOffset,
-      limit: systemStatusLimit,
+      limit: systemStatusLimit.describe(
+        "Page size; fleet_health pages hold at most 25 entries",
+      ),
     },
     readOnly: true,
     handler: ({
@@ -2139,62 +2656,70 @@ function registerCatalogTools(
     },
   });
 
-  registerActive(server, {
-    name: "surfmeter_search_actions",
-    description:
-      "Find less-common Surfmeter operations by intent. Returns action IDs, safety categories, executors, and parameter names. Use surfmeter_describe_action for the exact schema.",
-    schema: {
-      query: z.string().min(1),
-      category: z.enum(["read", "write", "destructive"]).optional(),
-      limit: z.number().int().min(1).max(20).default(8),
-    },
-    readOnly: true,
-    handler: ({ query, category, limit }) => {
-      const matches = [...catalog.values()]
-        .filter(
-          (action) => category === undefined || action.category === category,
-        )
-        .map((action) => ({ action, score: searchScore(action, query) }))
-        .filter(({ score }) => score > 0)
-        .sort(
-          (left, right) =>
-            right.score - left.score ||
-            left.action.name.localeCompare(right.action.name),
-        )
-        .slice(0, limit)
-        .map(({ action }) => actionSummary(action));
-      return { actions: matches };
-    },
+  const searchActions = createActionSearch(catalog.values());
+  const actionResult = z.object({
+    id: z.string(),
+    description: z.string(),
+    category: z.enum(["read", "write", "destructive"]),
+    executor: z.string(),
+    input_schema: z.record(z.string(), z.unknown()).optional(),
+    parameters: z.array(z.string()).optional(),
+    required_parameters: z.array(z.string()).optional(),
   });
 
   registerActive(server, {
-    name: "surfmeter_describe_action",
+    name: "surfmeter_search_actions",
     description:
-      "Get the exact schema, safety category, and required executor for one discovered Surfmeter action.",
-    schema: { action_id: z.string().min(1) },
+      "Find Surfmeter operations that have no tool of their own, by intent or by exact action ID. Each result carries the action ID, safety category, the executor tool to call, and its input_schema, so the action can be executed directly. A query naming only a resource, such as webhooks, lists its list and get actions first; total_matches tells whether raising limit would show more.",
+    schema: {
+      query: z.string().min(1),
+      category: z.enum(["read", "write", "destructive"]).optional(),
+      limit: z.number().int().min(1).max(20).default(5),
+      detail: z
+        .enum(["full", "names"])
+        .default("full")
+        .describe(
+          "full returns each action's input_schema; names returns only parameter names, for a cheaper overview",
+        ),
+    },
+    outputSchema: {
+      actions: z.array(actionResult),
+      total_matches: z.number().int(),
+    },
     readOnly: true,
-    handler: ({ action_id }) => {
-      const action = catalog.get(action_id);
-      if (!action) {
-        throw new Error(`Unknown action '${action_id}'`);
-      }
-      return actionSummary(action, true);
+    openWorld: false,
+    handler: ({ query, category, limit, detail }) => {
+      const matches = searchActions(query, category);
+      return {
+        actions: matches
+          .slice(0, limit)
+          .map((action) => actionSummary(action, detail === "full")),
+        total_matches: matches.length,
+      };
     },
   });
 
   const executorSchema = {
-    action_id: z.string().min(1),
-    params: jsonObject.default({}),
+    action_id: z
+      .string()
+      .min(1)
+      .describe("Action ID from surfmeter_search_actions"),
+    params: jsonObject
+      .default({})
+      .describe("Arguments matching the action's input_schema"),
   };
   for (const category of ["read", "write", "destructive"] as const) {
     registerActive(server, {
       name: actionExecutor(category),
+      ...(category === "destructive"
+        ? { meta: { "anthropic/requiresUserInteraction": true } }
+        : {}),
       description:
         category === "read"
-          ? "Execute a read-only Surfmeter action returned by surfmeter_search_actions."
+          ? "Execute a read-only Surfmeter action found with surfmeter_search_actions."
           : category === "write"
-            ? "Execute a non-destructive Surfmeter mutation returned by surfmeter_search_actions."
-            : "Execute a destructive Surfmeter action returned by surfmeter_search_actions. Confirm exact targets and consequences first.",
+            ? "Execute a non-destructive Surfmeter mutation found with surfmeter_search_actions."
+            : "Execute a destructive Surfmeter action found with surfmeter_search_actions: deletes, revocations, merges, and client disabling. Confirm exact targets and consequences with the user first.",
       schema: executorSchema,
       readOnly: category === "read",
       destructive: category === "destructive",
