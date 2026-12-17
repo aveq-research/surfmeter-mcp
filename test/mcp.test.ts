@@ -70,6 +70,8 @@ describe("Surfmeter MCP protocol surface", () => {
         "surfmeter_execute_write_action",
         "surfmeter_get_clients",
         "surfmeter_get_system_status",
+        "surfmeter_search_docs",
+        "surfmeter_read_docs",
         "surfmeter_search_actions",
         "surfmeter_search_anomalies",
         "surfmeter_search_measurements",
@@ -797,4 +799,41 @@ describe("Surfmeter MCP protocol surface", () => {
     await protocolClient.close();
     await server.close();
   });
+});
+
+it.each([
+  "catalog",
+  "direct",
+] as const)("reads public documentation without management credentials in %s", async (mode) => {
+  const { protocolClient, server } = await connect(mode);
+  const id = "/surfmeter-docs/reference/kpi/#stalling";
+  const fetchDocs = vi.fn(async () =>
+    Response.json([
+      { id, title: "KPIs", heading: "Stalling", text: "Playback stalls" },
+    ]),
+  );
+  vi.stubGlobal("fetch", fetchDocs);
+  try {
+    for (const name of ["surfmeter_search_docs", "surfmeter_read_docs"]) {
+      const result = await protocolClient.callTool({
+        name,
+        arguments:
+          name === "surfmeter_search_docs"
+            ? { query: "stalling" }
+            : { ids: [id] },
+      });
+      expect(result.isError).not.toBe(true);
+      expect(JSON.stringify(result.content)).toContain(
+        "https://docs.aveq.info" + id,
+      );
+    }
+    expect(fetchDocs).toHaveBeenCalledTimes(1);
+    expect(fetchDocs).toHaveBeenCalledWith(
+      "https://docs.aveq.info/surfmeter-docs/docs-index.json",
+      { headers: {}, redirect: "error", signal: expect.any(AbortSignal) },
+    );
+  } finally {
+    await protocolClient.close();
+    await server.close();
+  }
 });

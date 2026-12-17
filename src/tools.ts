@@ -8,6 +8,13 @@ import type {
   ZodRawShapeCompat,
 } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 
+import {
+  createDocumentation,
+  searchSchema,
+  readSchema,
+  searchDescription,
+  readDescription,
+} from "./documentation.js";
 import { SurfmeterClient } from "./client.js";
 import type { ToolMode } from "./config.js";
 import { errorResult, successResult } from "./result.js";
@@ -54,6 +61,8 @@ const registries = new WeakMap<McpServer, ToolRegistry>();
 
 /** Catalog actions that are also advertised as tools in catalog mode. */
 const promotedActions = new Set([
+  "surfmeter_search_docs",
+  "surfmeter_read_docs",
   "surfmeter_search_measurements",
   "surfmeter_search_anomalies",
   "surfmeter_update_client",
@@ -523,6 +532,21 @@ export function registerSurfmeterTools(
 ): void {
   const catalog = new Map<string, ActionDefinition>();
   registries.set(server, { catalog, mode });
+  const docs = createDocumentation();
+  register(server, {
+    name: "surfmeter_search_docs",
+    description: searchDescription,
+    schema: searchSchema.shape,
+    readOnly: true,
+    handler: docs.search,
+  });
+  register(server, {
+    name: "surfmeter_read_docs",
+    description: readDescription,
+    schema: readSchema.shape,
+    readOnly: true,
+    handler: docs.read,
+  });
 
   register(server, {
     name: "surfmeter_get_version",

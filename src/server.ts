@@ -2,6 +2,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
 import { SurfmeterClient } from "./client.js";
 import type { SurfmeterConfig, ToolMode } from "./config.js";
+import { docsGuidance } from "./documentation.js";
 import { registerSurfmeterTools } from "./tools.js";
 import { packageVersion } from "./version.js";
 
@@ -15,6 +16,8 @@ const conventions =
 export const serverInstructions: Record<ToolMode, string> = {
   catalog: [
     scope,
+    "Use surfmeter_search_docs and surfmeter_read_docs directly.",
+    docsGuidance,
     "Use surfmeter_get_clients, surfmeter_search_measurements, surfmeter_search_anomalies, surfmeter_update_client, and surfmeter_get_system_status directly.",
     "For every other operation, call surfmeter_search_actions with the intent or the exact action ID. Each result names the executor and carries the input_schema; call that executor with action_id and params.",
     "Never pass a write action to the read executor or a destructive action to the write executor. Confirm exact targets and consequences with the user before calling surfmeter_execute_destructive_action.",
@@ -22,6 +25,8 @@ export const serverInstructions: Record<ToolMode, string> = {
   ].join(" "),
   direct: [
     scope,
+    "Use surfmeter_search_docs and surfmeter_read_docs directly.",
+    docsGuidance,
     "Every operation is its own surfmeter_* tool. Common starting points are surfmeter_list_clients, surfmeter_search_measurements, surfmeter_search_anomalies, and surfmeter_list_fleet_health.",
     "Tools marked destructive delete, revoke, merge, or disable; confirm exact targets and consequences with the user before calling them.",
     conventions,

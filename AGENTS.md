@@ -27,7 +27,7 @@ Add `SURFMETER_FULL_INTEGRATION=1` to also run the extended pass that reads ever
 
 ## Architecture
 
-The server is a thin, layered wrapper around one HTTP API. Requests flow `index.ts` (stdio bootstrap) → `server.ts` (`McpServer` plus the host-facing instructions string) → `tools.ts` (schemas, safety categories, handlers) → `client.ts` (HTTP, `X-API-KEY`, error mapping) → `result.ts` (wrapping into `CallToolResult`).
+Management tools wrap one HTTP API. The two documentation tools use a separate unauthenticated index in `documentation.ts`. Requests flow `index.ts` (stdio bootstrap) → `server.ts` (`McpServer` plus the host-facing instructions string) → `tools.ts` (schemas, safety categories, handlers) → `client.ts` (HTTP, `X-API-KEY`, error mapping) → `result.ts` (wrapping into `CallToolResult`).
 
 `config.ts` turns `API_ENDPOINT` into a complete management endpoint: it appends `/client_admin_api/v1` unless the value already ends with it, so both a server origin and a full endpoint work. Handlers therefore pass bare paths such as `clients/7`.
 
@@ -35,14 +35,14 @@ The server is a thin, layered wrapper around one HTTP API. Requests flow `index.
 
 ### The action catalog
 
-This is the central design decision. The management API has well over a hundred operations, but in the default catalog mode the server advertises only nine MCP tools so that hosts do not have to load a huge tool definition. Everything else lives in an in-memory catalog that the model discovers at runtime. `SURFMETER_TOOL_MODE=direct` (parsed in `config.ts`, passed through `createServer()`) instead registers every catalog action as its own tool, for hosts that defer and search tools themselves.
+This is the central design decision. The management API has well over a hundred operations, but in the default catalog mode the server advertises only eleven MCP tools so that hosts do not have to load a huge tool definition. Everything else lives in an in-memory catalog that the model discovers at runtime. `SURFMETER_TOOL_MODE=direct` (parsed in `config.ts`, passed through `createServer()`) instead registers every catalog action as its own tool, for hosts that defer and search tools themselves.
 
 Two registration functions in `tools.ts` control this:
 
 - `register()` adds an action to the catalog. It also registers a live MCP tool when the action's name appears in the `promotedActions` set, or for every action in direct mode.
 - `registerActive()` registers a live MCP tool without adding a catalog entry. It sets all four annotation hints and adds `_meta["anthropic/alwaysLoad"]` for the tools in `alwaysLoadTools`, which has one set per mode.
 
-The nine advertised tools in catalog mode are the three promoted actions plus the six created in `registerCatalogTools()`, which direct mode skips entirely. Two of those six, `surfmeter_get_clients` and `surfmeter_get_system_status`, are consolidated front ends over several catalog actions and have no catalog entry of their own; the granular versions such as `surfmeter_list_clients` and `surfmeter_get_version` remain reachable through the catalog.
+The eleven advertised tools in catalog mode are the five promoted actions plus the six created in `registerCatalogTools()`, which direct mode skips entirely. Two of those six, `surfmeter_get_clients` and `surfmeter_get_system_status`, are consolidated front ends over several catalog actions and have no catalog entry of their own; the granular versions such as `surfmeter_list_clients` and `surfmeter_get_version` remain reachable through the catalog.
 
 Each action's `readOnly` and `destructive` flags derive its category — read, write, or destructive — and each category has its own executor tool with its own MCP annotations. The destructive executor also carries `_meta["anthropic/requiresUserInteraction"]`, so Claude Code cannot approve all destructive actions at once. `executeCatalogAction()` rejects a mismatch between the action's category and the executor used, and validates `params` against the action's Zod schema before any HTTP request happens.
 

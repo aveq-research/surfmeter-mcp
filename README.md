@@ -1,6 +1,6 @@
 # Surfmeter MCP Server
 
-A Model Context Protocol server for the AVEQ Surfmeter management API. It exposes typed tools for clients, measurements, anomalies, groups, ISPs, users, keys, capabilities, probe configurations, webhooks, settings, license usage, software downloads, and the built-in AI assistant.
+A Model Context Protocol server for the AVEQ Surfmeter management API and public documentation. It exposes typed tools for clients, measurements, anomalies, groups, ISPs, users, keys, capabilities, probe configurations, webhooks, settings, license usage, software downloads, and the built-in AI assistant.
 
 ## Requirements
 
@@ -47,12 +47,20 @@ Configure your MCP client to launch the installed `surfmeter-mcp` executable:
 
 ## Tool surface
 
-The server has two tool modes, selected with `SURFMETER_TOOL_MODE`.
+Both tool modes support documentation search. Set `SURFMETER_TOOL_MODE` to choose which management tools the host sees.
+
+### Public documentation
+
+Ask about a KPI definition, supported platforms or a configuration option. The first documentation request downloads the public index from `https://docs.aveq.info/surfmeter-docs/docs-index.json`. The process caches it in memory for an hour. Searches run locally. Neither your search terms nor the management API key go to the documentation site.
+
+Search defaults to current Automator documentation. Use `version: "1.x"` for legacy Automator or `version: "all"` for comparisons. For a version-specific fix, set `releases: true` and include the platform in the query. Use the returned URL to check the source.
 
 ### Catalog mode
 
-Catalog mode is the default. The server advertises nine tools, about 10.9 KB of `tools/list` JSON. Five common operations are promoted directly:
+Catalog mode is the default. The server advertises eleven tools. Seven are available directly.
 
+- `surfmeter_search_docs` searches public documentation by keyword and returns excerpts with citation URLs.
+- `surfmeter_read_docs` reads up to five sections by ID and returns a continuation offset for long sections.
 - `surfmeter_get_clients`: list a bounded page of clients or get one client
 - `surfmeter_update_client`: update client labels, tags, or groups
 - `surfmeter_search_measurements`: query and aggregate measurements
@@ -105,7 +113,7 @@ Configuration previews always mask credentials, because the MCP server never req
 
 ### Direct mode
 
-With `SURFMETER_TOOL_MODE=direct`, every catalog action is registered as its own MCP tool, and the search tool, the executors, and the two consolidated tools (`surfmeter_get_clients`, `surfmeter_get_system_status`) are left out. That is 129 tools and about 90 KB of `tools/list` JSON.
+With `SURFMETER_TOOL_MODE=direct`, every catalog action is registered as its own MCP tool, including both documentation tools. Direct mode omits `surfmeter_search_actions`, the executors and the two consolidated tools (`surfmeter_get_clients`, `surfmeter_get_system_status`).
 
 Direct mode suits hosts that defer and search tools themselves, such as Claude Code and the OpenAI Responses API with tool search. They then get per-action annotations, per-tool permission rules, host-side schema validation, and parallel read calls, and the model needs fewer round trips per operation. Hosts that load every tool upfront pay for every definition in each request, and VS Code caps a session at 128 tools, so keep catalog mode there.
 
