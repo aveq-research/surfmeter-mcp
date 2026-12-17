@@ -2,6 +2,8 @@ import { z } from "zod";
 import {
   AnalyticsQueryError,
   boundedSearch,
+  indexScope,
+  boundedOptions,
   type DashboardContext,
 } from "./bounded-search.js";
 import {
@@ -23,25 +25,11 @@ const search = {
     .describe(
       "Elasticsearch Query DSL object (preferred) or JSON string. Use .keyword for exact text matching.",
     ),
-  source_only: z.boolean().optional(),
+  source_only: boundedOptions.source_only,
   size: z.number().int().nonnegative().optional(),
   from: z.number().int().nonnegative().optional(),
   search_after: z.array(z.unknown()).optional(),
 };
-const scope = z
-  .enum([
-    "web",
-    "video",
-    "network",
-    "speedtest",
-    "conferencing",
-    "gaming",
-    "error_events",
-  ])
-  .optional()
-  .describe(
-    "Limit the search to one measurement index family. Omit for all families except error_events.",
-  );
 const scroll = z
   .string()
   .regex(/^\d+[smh]$/)
@@ -100,14 +88,10 @@ export function createAnalyticsTools(
   const management = context === "management";
   const options = management
     ? search
-    : {
-        body: search.body,
-        size: z.number().int().min(0).max(100).optional(),
-        source_only: search.source_only,
-      };
+    : { body: search.body, ...boundedOptions };
   const limits = management
     ? ""
-    : " Use query, aggs, sort, size and _source. Max 100 hits, 10 IDs, 100 terms buckets per level. No scripts, scroll or pagination. Page filters and default time range apply automatically. Use a single terms query for batch IDs.";
+    : " Put query, aggs, sort, size and _source in body. Omit _source for summary fields. Use source_only outside body for hits only. Aggregations always return the full response envelope. Max 100 hits, 10 IDs, 100 terms buckets per level. No scripts, scroll or pagination. Page filters and default time range apply automatically. Use a single terms query for batch IDs.";
   async function dispatch(call: AnalyticsRequest) {
     const result = await request(call);
     if (
@@ -121,7 +105,7 @@ export function createAnalyticsTools(
   }
   function run(
     operation: "search_measurements" | "search_anomalies",
-    params: Record<string, unknown>,
+    params: Record<string, unknown> & { body: unknown },
   ) {
     return dispatch({
       operation,
@@ -135,8 +119,13 @@ export function createAnalyticsTools(
     surfmeter_search_measurements: read(
       "surfmeter_search_measurements",
       "Search and aggregate measurement documents with Elasticsearch Query DSL. Prefer filters and aggregations server-side; use .keyword for exact text fields. Common fields: @timestamp, type (WebMeasurement, VideoMeasurement, ...), client.uuid, client.label, client.tags, client.type, study.subject, domain, statistic_values.initial_loading_delay (seconds)." +
-        limits,
-      { ...options, index_scope: scope, ...(management ? { scroll } : {}) },
+        limits +
+        (management ? "" : " Put index_scope outside body."),
+      {
+        ...options,
+        index_scope: indexScope,
+        ...(management ? { scroll } : {}),
+      },
       (params) => run("search_measurements", params),
     ),
     surfmeter_get_measurement: read(

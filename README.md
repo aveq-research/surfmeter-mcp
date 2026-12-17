@@ -76,6 +76,8 @@ Set `SURFMETER_TOOL_MODE=analytics` to expose exactly six tools. The host can se
 
 A search defaults to the last seven days. For a different period, include a complete ISO 8601 range on `@timestamp` in the query or a top-level bool filter. A simple `terms` lookup on `id` or `anomaly_id.keyword` accepts up to ten IDs and omits the default time window. Use numeric measurement IDs and public anomaly IDs. Search results are limited to 100 hits. Use `size: 0` for aggregations. The supported bucket types are `terms` and `date_histogram`. Use smaller intervals of time or fewer buckets when a request exceeds the aggregation budget. Scripts, scroll and arbitrary index names are unavailable.
 
+Put the Elasticsearch query in `body`. You can supply `size`, `source_only` and the measurement-only `index_scope` alongside `body` or inside it. If you supply an option twice, both values must agree. Omitting `_source` or setting it to `true` returns the permitted summary fields. Use an ID lookup for a complete record. `source_only` applies to hit lists. Searches with aggregations always retain the aggregation results.
+
 Node.js applications can import `createAnalyticsTools` and `createDocumentationTools` from `@aveq-research/surfmeter-mcp/analytics`. Pass an authenticated, request-scoped function to `createAnalyticsTools(request, context)`. It receives a typed `AnalyticsRequest` with the operation and validated arguments. Keep user credentials outside model inputs. The optional context supplies a time range, measurement family, client labels, UUIDs, tags and subjects. Use one documentation instance per process for caching. The existing catalog and direct modes select the full management search interface.
 
 ### Catalog mode

@@ -59,13 +59,30 @@ const query = z.union([leaf, bool(z.union([leaf, bool(leaf)]))]);
 const sortField = one(
   z.union([direction, z.strictObject({ order: direction })]),
 );
-const bodySchema = z.strictObject({
-  query: query.optional(),
+export const indexScope = z
+  .enum([
+    "web",
+    "video",
+    "network",
+    "speedtest",
+    "conferencing",
+    "gaming",
+    "error_events",
+  ])
+  .optional()
+  .describe(
+    "Limit the search to one measurement index family. Omit for all families except error_events.",
+  );
+export const boundedOptions = {
   size: z.number().int().min(0).max(100).optional(),
+  source_only: z.boolean().optional(),
+};
+const bodySchema = z.strictObject({
+  ...boundedOptions,
+  index_scope: indexScope,
+  query: query.optional(),
   track_total_hits: z.boolean().optional(),
-  _source: z
-    .union([z.literal(false), z.array(field).min(1).max(50)])
-    .optional(),
+  _source: z.union([z.boolean(), z.array(field).min(1).max(50)]).optional(),
   sort: z
     .union([sortField, z.array(z.union([field, sortField])).max(3)])
     .optional(),
@@ -308,8 +325,21 @@ const families = new Set([
   "gaming",
 ]);
 
+// A search option can be supplied alongside body or within it. Never guess
+// which value the caller intended when the two disagree.
+function option<T>(name: string, outer: T | undefined, inner: T | undefined) {
+  if (outer !== undefined && inner !== undefined && outer !== inner)
+    throw new AnalyticsQueryError(
+      `Conflicting ${name}. Specify it once outside body.`,
+    );
+  return outer ?? inner;
+}
+
 export function boundedSearch(
-  params: Record<string, unknown>,
+  params: Pick<
+    z.infer<typeof bodySchema>,
+    "size" | "source_only" | "index_scope"
+  > & { body: unknown },
   anomaly: boolean,
   context: DashboardContext,
 ) {
@@ -324,9 +354,14 @@ export function boundedSearch(
     }
   }
   const b = bodySchema.parse(input);
+  const requestedSize = option("size", params.size, b.size);
+  const scope = option("index_scope", params.index_scope, b.index_scope);
+  const sourceOnly = option("source_only", params.source_only, b.source_only);
+  if (anomaly && scope !== undefined)
+    throw new AnalyticsQueryError("index_scope is only valid for measurements");
   const fields = anomaly ? anomalies : measurements;
   if (
-    b._source &&
+    Array.isArray(b._source) &&
     b._source.some(
       (name) =>
         !fields.includes(name) &&
@@ -337,17 +372,9 @@ export function boundedSearch(
       "Use summary fields or fetch a specific record by ID for complete data",
     );
 
-  if (
-    params.size !== undefined &&
-    b.size !== undefined &&
-    params.size !== b.size
-  )
-    throw new AnalyticsQueryError("Use a single size");
   if (b.aggs && b.aggregations)
     throw new AnalyticsQueryError("Use a single aggs object");
   const aggs = b.aggs ?? b.aggregations;
-  if (aggs && params.source_only)
-    throw new AnalyticsQueryError("Omit source_only for aggregations");
   const q = b.query ?? { match_all: {} };
   const ids =
     "terms" in q ? q.terms[anomaly ? "anomaly_id.keyword" : "id"] : undefined;
@@ -403,20 +430,15 @@ export function boundedSearch(
           selected[0]!.toUpperCase() + selected.slice(1) + "Measurement",
       },
     });
-  if (
-    !anomaly &&
-    selected &&
-    params.index_scope &&
-    params.index_scope !== selected
-  )
+  if (!anomaly && selected && scope && scope !== selected)
     throw new AnalyticsQueryError(
       "Use the measurement family selected on the current page or omit index_scope",
     );
-  const scope = params.index_scope ?? selected;
-  const size = ids?.length ?? b.size ?? Number(params.size ?? (aggs ? 0 : 10));
+  const familyScope = scope ?? selected;
+  const size = ids?.length ?? requestedSize ?? (aggs ? 0 : 10);
   return {
-    ...(!anomaly && scope ? { index_scope: scope } : {}),
-    ...(params.source_only ? { source_only: true } : {}),
+    ...(!anomaly && familyScope ? { index_scope: familyScope } : {}),
+    ...(!aggs && sourceOnly ? { source_only: true } : {}),
     body: {
       query: { bool: { filter: filters } },
       size,
@@ -425,7 +447,7 @@ export function boundedSearch(
       ...(size
         ? {
             sort: b.sort ?? [{ "@timestamp": "desc" }],
-            _source: b._source ?? fields,
+            _source: b._source === true ? fields : (b._source ?? fields),
           }
         : {}),
     },

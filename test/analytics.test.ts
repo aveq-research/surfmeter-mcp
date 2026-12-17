@@ -143,6 +143,57 @@ describe("read-only analytics", () => {
       },
     });
   });
+  it("interprets _source true as the permitted summary for each family", async () => {
+    const tools = createAnalyticsTools(request, page);
+    for (const search of [
+      tools.surfmeter_search_measurements,
+      tools.surfmeter_search_anomalies,
+    ]) {
+      const defaults = await search.handler({ body: { size: 1 } });
+      expect(
+        await search.handler({ body: { _source: true }, size: 1 }),
+      ).toEqual(defaults);
+      expect(
+        await search.handler({ body: { _source: false, source_only: true } }),
+      ).toMatchObject({
+        params: { source_only: true, body: { _source: false } },
+      });
+    }
+  });
+
+  it("preserves percentiles, selection and time range for equivalent search options", async () => {
+    const search = createAnalyticsTools(request, page)
+      .surfmeter_search_measurements.handler;
+    const body = {
+      query: { range: { "@timestamp": { gte: start, lte: end } } },
+      aggs: {
+        by_service: {
+          terms: { field: "study.subject.keyword", size: 50 },
+          aggs: {
+            mos: {
+              percentiles: {
+                field: "statistic_values.p1203_overall_mos",
+                percents: [25, 50, 75],
+              },
+            },
+          },
+        },
+      },
+    };
+    const expected = await search({ body, index_scope: "video", size: 0 });
+    expect(expected).toMatchObject({
+      params: { body: { aggs: body.aggs, size: 0 } },
+    });
+    expect(expected).not.toHaveProperty("params.source_only");
+    const nested = { ...body, size: 0, index_scope: "video" };
+    for (const input of [
+      { body: nested, source_only: true },
+      { body: { ...nested, source_only: true } },
+      { body: JSON.stringify(nested), index_scope: "video", size: 0 },
+    ])
+      expect(await search(input)).toEqual(expected);
+  });
+
   it("supports nested terms, percentiles and time buckets", async () => {
     const aggs = {
       days: {
@@ -177,6 +228,11 @@ describe("read-only analytics", () => {
       { body: {}, scroll: "1m" },
       { body: {}, from: 1 },
       { body: {}, index_scope: "network" },
+      { body: { index_scope: "network" } },
+      { body: { index_scope: "bogus" } },
+      { body: { index_scope: "network" }, index_scope: "video" },
+      { body: { source_only: true }, source_only: false },
+      { body: { source_only: "true" } },
       { body: { size: 101 } },
       { body: { size: 1 }, size: 2 },
       { body: '{"query":{"script":{"script":"1"}}}' },
@@ -199,6 +255,11 @@ describe("read-only analytics", () => {
       { body: { query: { range: { "@timestamp": { gte: end, lt: start } } } } },
     ])
       await expect(search(input)).rejects.toThrow();
+    await expect(
+      createAnalyticsTools(send).surfmeter_search_anomalies.handler({
+        body: { index_scope: "video" },
+      }),
+    ).rejects.toThrow("index_scope");
     expect(send).not.toHaveBeenCalled();
   });
   it("leaves management searches unchanged", async () => {

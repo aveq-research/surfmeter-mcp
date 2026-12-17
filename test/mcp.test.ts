@@ -29,7 +29,9 @@ async function connect(toolMode: ToolMode) {
 
 describe("Surfmeter MCP protocol surface", () => {
   it("registers exactly six bounded reads in analytics mode", async () => {
-    const send = vi.fn(async () => Response.json({ hits: { hits: [] } }));
+    const send = vi.fn(async (_url: unknown, _init: RequestInit) =>
+      Response.json({ hits: { hits: [] } }),
+    );
     vi.stubGlobal("fetch", send);
     const { protocolClient, server } = await connect("analytics");
     try {
@@ -67,9 +69,15 @@ describe("Surfmeter MCP protocol surface", () => {
       expect(send).not.toHaveBeenCalled();
       await protocolClient.callTool({
         name: "surfmeter_search_measurements",
-        arguments: { body: { size: 0 } },
+        arguments: { body: { size: 1, index_scope: "video", _source: true } },
       });
       expect(send).toHaveBeenCalledOnce();
+      const payload = JSON.parse(String(send.mock.calls[0]?.[1].body));
+      expect(payload).toMatchObject({
+        index_scope: "video",
+        body: { size: 1, _source: expect.arrayContaining(["id"]) },
+      });
+      expect(payload.body).not.toHaveProperty("index_scope");
     } finally {
       await protocolClient.close();
       await server.close();
