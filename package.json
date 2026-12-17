@@ -1,6 +1,6 @@
 {
   "name": "@aveq-research/surfmeter-mcp",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "MCP server for the AVEQ Surfmeter management API",
   "type": "module",
   "exports": {

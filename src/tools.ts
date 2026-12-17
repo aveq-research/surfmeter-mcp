@@ -1258,7 +1258,7 @@ export function registerSurfmeterTools(
   register(server, {
     name: "surfmeter_search_measurements",
     description:
-      "Search and aggregate measurement documents with Elasticsearch Query DSL. Prefer filters and aggregations server-side; use .keyword for exact text fields. Common fields: @timestamp, type (WebMeasurement, VideoMeasurement, ...), client.uuid, client.label, client.tags, client.type, study.subject, domain.",
+      "Search and aggregate measurement documents with Elasticsearch Query DSL. Prefer filters and aggregations server-side; use .keyword for exact text fields. Common fields: @timestamp, type (WebMeasurement, VideoMeasurement, ...), client.uuid, client.label, client.tags, client.type, study.subject, domain, statistic_values.initial_loading_delay (seconds).",
     schema: {
       ...searchOptions,
       index_scope: z
@@ -1287,7 +1287,8 @@ export function registerSurfmeterTools(
   });
   register(server, {
     name: "surfmeter_get_measurement",
-    description: "Get one measurement document by Elasticsearch document ID.",
+    description:
+      "Get one measurement by its numeric id field, supplied as a string. For multiple IDs use surfmeter_search_measurements with a terms query on id.",
     schema: { id: z.string().min(1) },
     readOnly: true,
     handler: ({ id }) => data(client, { path: `measurements/${id}` }),
@@ -1362,7 +1363,8 @@ export function registerSurfmeterTools(
   });
   register(server, {
     name: "surfmeter_get_anomaly",
-    description: "Get one anomaly event by its public anomaly_id.",
+    description:
+      "Get one anomaly event by its public anomaly_id. For multiple events use surfmeter_search_anomalies with a terms query on anomaly_id.keyword.",
     schema: { anomaly_id: z.string().min(1) },
     readOnly: true,
     handler: ({ anomaly_id }) =>
