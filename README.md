@@ -55,6 +55,21 @@ Ask about a KPI definition, supported platforms or a configuration option. The f
 
 Search defaults to current Automator documentation. Use `version: "1.x"` for legacy Automator or `version: "all"` for comparisons. For a version-specific fix, set `releases: true` and include the platform in the query. Use the returned URL to check the source.
 
+Node.js applications can import the documentation tools directly. This entry point needs no management API credentials and starts no MCP transport. Reuse one instance to share the cache across requests.
+
+```js
+import { createDocumentation } from "@aveq-research/surfmeter-mcp/documentation";
+
+const docs = createDocumentation();
+const matches = await docs.search({ query: "initial loading delay" });
+if (matches.length) {
+  const sections = await docs.read({ ids: [matches[0].id] });
+  console.log(sections);
+}
+```
+
+The same module exports `searchSchema`, `readSchema`, `searchDescription`, `readDescription` and `docsGuidance` for tool adapters. Validate model inputs with the schemas before calling the functions.
+
 ### Catalog mode
 
 Catalog mode is the default. The server advertises eleven tools. Seven are available directly.

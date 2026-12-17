@@ -1,8 +1,16 @@
 {
   "name": "@aveq-research/surfmeter-mcp",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "MCP server for the AVEQ Surfmeter management API",
   "type": "module",
+  "exports": {
+    "./documentation": {
+      "types": "./build/documentation.d.ts",
+      "import": "./build/documentation.js"
+    },
+    "./package.json": "./package.json",
+    "./build/*": "./build/*"
+  },
   "bin": {
     "surfmeter-mcp": "build/index.js"
   },
@@ -27,7 +35,7 @@
     "format:check": "biome format .",
     "test": "vitest run",
     "test:integration": "vitest run test/integration",
-    "test:all": "pnpm format:check && pnpm check && pnpm test && pnpm build",
+    "test:all": "pnpm format:check && pnpm check && pnpm test && pnpm build && node scripts/check-documentation.mjs",
     "prepack": "pnpm build"
   },
   "engines": {
