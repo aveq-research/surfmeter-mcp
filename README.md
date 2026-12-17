@@ -23,7 +23,7 @@ The server requires two environment variables:
 - `API_ENDPOINT`: Either the Surfmeter server origin, such as `https://surfmeter-server.demo-analytics.aveq.info`, or the complete management endpoint, such as `https://surfmeter-server.demo-analytics.aveq.info/client_admin_api/v1`.
 - `API_KEY`: A Surfmeter management API key. It is sent in the `X-API-KEY` request header.
 - `API_TIMEOUT_MS`: Optional request timeout in milliseconds. The default is 30000.
-- `SURFMETER_TOOL_MODE`: Optional, `catalog` (the default) or `direct`. See [Tool surface](#tool-surface).
+- `SURFMETER_TOOL_MODE`: Optional, `catalog` (the default), `direct` or `analytics`. See [Tool surface](#tool-surface).
 
 Do not put a real key in source control. `.env` is ignored, but MCP clients should normally inject the values through their server configuration.
 
@@ -47,7 +47,7 @@ Configure your MCP client to launch the installed `surfmeter-mcp` executable:
 
 ## Tool surface
 
-Both tool modes support documentation search. Set `SURFMETER_TOOL_MODE` to choose which management tools the host sees.
+All modes support documentation search. Set `SURFMETER_TOOL_MODE` to choose which management tools the host sees.
 
 ### Public documentation
 
@@ -69,6 +69,14 @@ if (matches.length) {
 ```
 
 The same module exports `searchSchema`, `readSchema`, `searchDescription`, `readDescription` and `docsGuidance` for tool adapters. Validate model inputs with the schemas before calling the functions.
+
+### Read-only analytics mode
+
+Set `SURFMETER_TOOL_MODE=analytics` to expose exactly six tools. The host can search and read public documentation, search measurements and anomalies, and get a single measurement or anomaly by ID. There are no catalog executors. The configured API key still determines which data the server can read. Use a viewer account for this mode.
+
+A search defaults to the last seven days. For a different period, include a complete ISO 8601 range on `@timestamp` in the query or a top-level bool filter. A simple `terms` lookup on `id` or `anomaly_id.keyword` accepts up to ten IDs and omits the default time window. Use numeric measurement IDs and public anomaly IDs. Search results are limited to 100 hits. Use `size: 0` for aggregations. The supported bucket types are `terms` and `date_histogram`. Use smaller intervals of time or fewer buckets when a request exceeds the aggregation budget. Scripts, scroll and arbitrary index names are unavailable.
+
+Node.js applications can import `createAnalyticsTools` and `createDocumentationTools` from `@aveq-research/surfmeter-mcp/analytics`. Pass an authenticated, request-scoped function to `createAnalyticsTools(request, context)`. It receives a typed `AnalyticsRequest` with the operation and validated arguments. Keep user credentials outside model inputs. The optional context supplies a time range, measurement family, client labels, UUIDs, tags and subjects. Use one documentation instance per process for caching. The existing catalog and direct modes select the full management search interface.
 
 ### Catalog mode
 

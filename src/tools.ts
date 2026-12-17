@@ -8,13 +8,7 @@ import type {
   ZodRawShapeCompat,
 } from "@modelcontextprotocol/sdk/server/zod-compat.js";
 
-import {
-  createDocumentation,
-  searchSchema,
-  readSchema,
-  searchDescription,
-  readDescription,
-} from "./documentation.js";
+import { createAnalyticsTools, createDocumentationTools } from "./analytics.js";
 import { SurfmeterClient } from "./client.js";
 import type { ToolMode } from "./config.js";
 import { errorResult, successResult } from "./result.js";
@@ -73,6 +67,11 @@ const promotedActions = new Set([
  * Code reads _meta["anthropic/alwaysLoad"]; keep each set at five or fewer.
  */
 const alwaysLoadTools: Record<ToolMode, ReadonlySet<string>> = {
+  analytics: new Set([
+    "surfmeter_search_measurements",
+    "surfmeter_search_anomalies",
+    "surfmeter_search_docs",
+  ]),
   catalog: new Set([
     "surfmeter_search_actions",
     "surfmeter_execute_read_action",
@@ -202,7 +201,7 @@ function register<S extends ZodRawShapeCompat>(
     schema: options.schema,
   });
 
-  if (mode === "direct" || promotedActions.has(options.name)) {
+  if (mode !== "catalog" || promotedActions.has(options.name)) {
     registerActive(server, options);
   }
 }
@@ -261,18 +260,6 @@ const licenseEnd = z
   .describe(
     "ISO 8601 time within the last month to include. Omitted, the range ends with the current month",
   );
-const searchBody = z
-  .union([jsonObject, z.string().min(2)])
-  .describe(
-    "Elasticsearch Query DSL object (preferred) or JSON string. Use .keyword for exact text matching.",
-  );
-const searchOptions = {
-  body: searchBody,
-  source_only: z.boolean().optional(),
-  size: z.number().int().nonnegative().optional(),
-  from: z.number().int().nonnegative().optional(),
-  search_after: z.array(z.unknown()).optional(),
-};
 const notificationConfig = z
   .object({
     anomaly_events: z.boolean().optional(),
@@ -532,21 +519,40 @@ export function registerSurfmeterTools(
 ): void {
   const catalog = new Map<string, ActionDefinition>();
   registries.set(server, { catalog, mode });
-  const docs = createDocumentation();
-  register(server, {
-    name: "surfmeter_search_docs",
-    description: searchDescription,
-    schema: searchSchema.shape,
-    readOnly: true,
-    handler: docs.search,
-  });
-  register(server, {
-    name: "surfmeter_read_docs",
-    description: readDescription,
-    schema: readSchema.shape,
-    readOnly: true,
-    handler: docs.read,
-  });
+  const docs = createDocumentationTools();
+  register(server, docs.surfmeter_search_docs);
+  register(server, docs.surfmeter_read_docs);
+  const analytics = createAnalyticsTools(
+    (call) => {
+      switch (call.operation) {
+        case "get_measurement":
+          return data(client, { path: `measurements/${call.id}` });
+        case "get_anomaly":
+          return data(client, {
+            path: `anomaly_events/${encodeURIComponent(call.anomaly_id)}`,
+          });
+        case "search_measurements":
+          return data(client, {
+            method: "POST",
+            path: "measurements/search",
+            body: call.params,
+          });
+        case "search_anomalies":
+          return data(client, {
+            method: "POST",
+            path: "anomaly_events/search",
+            body: call.params,
+          });
+      }
+    },
+    mode === "analytics" ? {} : "management",
+  );
+  register(server, analytics.surfmeter_search_measurements);
+  register(server, analytics.surfmeter_get_measurement);
+  register(server, analytics.surfmeter_search_anomalies);
+  register(server, analytics.surfmeter_get_anomaly);
+  // No catalog executor or other management operation exists in this mode.
+  if (mode === "analytics") return;
 
   register(server, {
     name: "surfmeter_get_version",
@@ -1256,44 +1262,6 @@ export function registerSurfmeterTools(
   });
 
   register(server, {
-    name: "surfmeter_search_measurements",
-    description:
-      "Search and aggregate measurement documents with Elasticsearch Query DSL. Prefer filters and aggregations server-side; use .keyword for exact text fields. Common fields: @timestamp, type (WebMeasurement, VideoMeasurement, ...), client.uuid, client.label, client.tags, client.type, study.subject, domain, statistic_values.initial_loading_delay (seconds).",
-    schema: {
-      ...searchOptions,
-      index_scope: z
-        .enum([
-          "web",
-          "video",
-          "network",
-          "speedtest",
-          "conferencing",
-          "gaming",
-          "error_events",
-        ])
-        .optional()
-        .describe(
-          "Limit the search to one measurement index family. Omitted, the search covers every measurement family but not error_events, which holds player errors of client-analytics sessions",
-        ),
-      scroll: z
-        .string()
-        .regex(/^\d+[smh]$/)
-        .optional()
-        .describe("Optional Elasticsearch scroll timeout such as 1m"),
-    },
-    readOnly: true,
-    handler: (body) =>
-      data(client, { method: "POST", path: "measurements/search", body }),
-  });
-  register(server, {
-    name: "surfmeter_get_measurement",
-    description:
-      "Get one measurement by its numeric id field, supplied as a string. For multiple IDs use surfmeter_search_measurements with a terms query on id.",
-    schema: { id: z.string().min(1) },
-    readOnly: true,
-    handler: ({ id }) => data(client, { path: `measurements/${id}` }),
-  });
-  register(server, {
     name: "surfmeter_get_p1203_report",
     description:
       "Get ITU-T P.1203 input data using the parent video measurement's numeric id field, not video_measurement_id.",
@@ -1352,26 +1320,6 @@ export function registerSurfmeterTools(
       data(client, { path: `measurements/${id}/traceroute_ip_details` }),
   });
 
-  register(server, {
-    name: "surfmeter_search_anomalies",
-    description:
-      "Search and aggregate anomaly episode documents with Elasticsearch Query DSL. Use .keyword for exact text fields. Common fields: @timestamp, first_seen_at, last_seen_at, resolved_at, status, severity, measurement_type, statistic_name, subject, client_uuid, client_label, client_tags, isp_name, country.",
-    schema: searchOptions,
-    readOnly: true,
-    handler: (body) =>
-      data(client, { method: "POST", path: "anomaly_events/search", body }),
-  });
-  register(server, {
-    name: "surfmeter_get_anomaly",
-    description:
-      "Get one anomaly event by its public anomaly_id. For multiple events use surfmeter_search_anomalies with a terms query on anomaly_id.keyword.",
-    schema: { anomaly_id: z.string().min(1) },
-    readOnly: true,
-    handler: ({ anomaly_id }) =>
-      data(client, {
-        path: `anomaly_events/${encodeURIComponent(anomaly_id)}`,
-      }),
-  });
   register(server, {
     name: "surfmeter_resolve_anomalies",
     description:

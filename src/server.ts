@@ -1,5 +1,6 @@
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 
+import { analyticsGuidance } from "./analytics.js";
 import { SurfmeterClient } from "./client.js";
 import type { SurfmeterConfig, ToolMode } from "./config.js";
 import { docsGuidance } from "./documentation.js";
@@ -14,6 +15,11 @@ const conventions =
 
 /** Host-facing instructions; Claude Code cuts these at 4,096 characters. */
 export const serverInstructions: Record<ToolMode, string> = {
+  analytics: [
+    "Read-only Surfmeter measurements, anomalies and public documentation. Searches default to the last seven days. Use ISO timestamps with explicit start and end for another period.",
+    analyticsGuidance,
+    docsGuidance,
+  ].join(" "),
   catalog: [
     scope,
     "Use surfmeter_search_docs and surfmeter_read_docs directly.",

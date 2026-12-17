@@ -28,6 +28,54 @@ async function connect(toolMode: ToolMode) {
 }
 
 describe("Surfmeter MCP protocol surface", () => {
+  it("registers exactly six bounded reads in analytics mode", async () => {
+    const send = vi.fn(async () => Response.json({ hits: { hits: [] } }));
+    vi.stubGlobal("fetch", send);
+    const { protocolClient, server } = await connect("analytics");
+    try {
+      const { tools } = await protocolClient.listTools();
+      expect(tools.map((t) => t.name).sort()).toEqual([
+        "surfmeter_get_anomaly",
+        "surfmeter_get_measurement",
+        "surfmeter_read_docs",
+        "surfmeter_search_anomalies",
+        "surfmeter_search_docs",
+        "surfmeter_search_measurements",
+      ]);
+      expect(
+        tools.every(
+          (t) => t.annotations?.readOnlyHint && !t.annotations.destructiveHint,
+        ),
+      ).toBe(true);
+      for (const name of [
+        "surfmeter_update_client",
+        "surfmeter_resolve_anomalies",
+        "surfmeter_execute_read_action",
+      ]) {
+        expect(
+          (await protocolClient.callTool({ name, arguments: {} })).isError,
+        ).toBe(true);
+      }
+      expect(
+        (
+          await protocolClient.callTool({
+            name: "surfmeter_search_measurements",
+            arguments: { body: { size: 101 } },
+          })
+        ).isError,
+      ).toBe(true);
+      expect(send).not.toHaveBeenCalled();
+      await protocolClient.callTool({
+        name: "surfmeter_search_measurements",
+        arguments: { body: { size: 0 } },
+      });
+      expect(send).toHaveBeenCalledOnce();
+    } finally {
+      await protocolClient.close();
+      await server.close();
+    }
+  });
+
   it("lists annotated tools and invokes the API through MCP", async () => {
     const fetchMock = vi.fn(async (input: string | URL | Request) => {
       const url = new URL(

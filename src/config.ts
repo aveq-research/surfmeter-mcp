@@ -1,4 +1,4 @@
-export type ToolMode = "catalog" | "direct";
+export type ToolMode = "catalog" | "direct" | "analytics";
 
 export interface SurfmeterConfig {
   apiEndpoint: string;
@@ -51,10 +51,10 @@ function parseToolMode(value: string | undefined): ToolMode {
   if (mode === undefined || mode === "" || mode === "catalog") {
     return "catalog";
   }
-  if (mode === "direct") {
-    return "direct";
+  if (mode === "direct" || mode === "analytics") {
+    return mode;
   }
-  throw new Error("SURFMETER_TOOL_MODE must be either catalog or direct");
+  throw new Error("SURFMETER_TOOL_MODE must be catalog, direct or analytics");
 }
 
 export function loadConfig(

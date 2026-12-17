@@ -41,6 +41,9 @@ describe("configuration", () => {
     expect(
       loadConfig({ ...base, SURFMETER_TOOL_MODE: " Direct " }).toolMode,
     ).toBe("direct");
+    expect(
+      loadConfig({ ...base, SURFMETER_TOOL_MODE: "analytics" }).toolMode,
+    ).toBe("analytics");
     expect(() => loadConfig({ ...base, SURFMETER_TOOL_MODE: "all" })).toThrow(
       "SURFMETER_TOOL_MODE",
     );
